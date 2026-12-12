@@ -6142,7 +6142,7 @@ fn show_timeline_panel(
     let timeline_fps = active_timeline_fps(state);
     // 2b. Ruler + main track content (`TimelineRuler`, `TimeLineTrackHeader.qml`, `MainTimeLineSegmentVideo.qml`).
     let ruler_rect = Rect::from_min_max(
-        Pos2::new(tl_canvas.header_divider.max.x + 1.0, tb_rect.max.y),
+        Pos2::new(tl_canvas.header_divider.max.x, tb_rect.max.y),
         Pos2::new(rect.max.x - 4.0, tb_rect.max.y + RULER_HEIGHT_EXPANDED),
     );
     if show_ruler {
@@ -6631,7 +6631,7 @@ fn compute_timeline_canvas_layout_ex(
 
     let flicker_top = (tb_rect.max.y + RULER_H).round();
     let flicker_bottom = (sb_min_y - 4.0).max(flicker_top + 40.0).round();
-    let drop_left = (panel_rect.min.x + header_w + TIME_LEFT_MARGIN).round();
+    let drop_left = (header_div_x + 1.0 + TIME_LEFT_MARGIN).round();
     let drop_right = (panel_rect.max.x - END_SHADOW_W).max(drop_left + 120.0).round();
     let drop_h = 70.0_f32.min((flicker_bottom - flicker_top - 12.0).max(40.0)).round();
     let drop_top = ((flicker_top + flicker_bottom - drop_h) * 0.5).round();
@@ -7225,7 +7225,7 @@ fn show_main_track_content(
     let layout = compute_main_track_layout(panel_rect, canvas, clip_h, ui_state.timeline_scroll_x);
     let has_clips = !state.timeline_clips.is_empty();
     let canvas_clip = Rect::from_min_max(
-        Pos2::new(canvas.header_divider.max.x + 1.0, canvas.header_divider.min.y),
+        Pos2::new(canvas.header_divider.max.x, canvas.header_divider.min.y),
         Pos2::new(panel_rect.max.x - 6.0, canvas.scrollbar_rect.min.y - 2.0),
     );
     let mut header_tip: Option<(Pos2, &'static str)> = None;
@@ -7233,12 +7233,16 @@ fn show_main_track_content(
     // Blank canvas click deselects the Timeline clip (`Project | Details`) AND jumps playhead to clicked X.
     let blank_resp = ui.interact(canvas_clip, egui::Id::NULL.with("ed_tl_canvas_blank"), Sense::click());
 
-    // Subtle main-track row band.
-    ui.painter().rect_filled(
-        layout.lane,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 4),
-    );
+    // Bottom-adsorbed main-track left header band (`TimeLineTrackHeader.qml` L15:
+    // `LVColor.Fill_Background_Level4` = `#2A2A2A` left of `foldLine`, keeping canvas `#262626` clean).
+    if has_clips {
+        let header_band = Rect::from_min_max(
+            Pos2::new(panel_rect.min.x, (layout.lane.min.y - 1.0).max(canvas.header_divider.min.y)),
+            Pos2::new(canvas.header_divider.min.x, (layout.lane.max.y + 1.0).min(canvas.scrollbar_rect.min.y)),
+        );
+        ui.painter()
+            .rect_filled(header_band, CornerRadius::ZERO, Color32::from_rgb(0x2A, 0x2A, 0x2A));
+    }
 
     // Track header icons (`TimeLineTrackHeader.qml` L123-245):
     // - Expanded (`124px`): `video | lock | hide | mute | more (...)` + right-click track settings menu.
@@ -7355,7 +7359,9 @@ fn show_main_track_content(
         }
     }
 
-    // `Cover` tile (`38×38`, `#3B3B3B`, `r=4`, dashed `#FFFFFF1A`, `btncoverEdit.svg` + `"Cover"`).
+    // `Cover` tile (`MainTimeLineMainTrackInnerHeader.qml` L355-455): `38×38`, `#3B3B3B` (`Fill_Background_Level5`),
+    // `radius: 4`, dashed `Alpha10W_White_01` (`dashPattern: [1, 3]`), `btncoverEdit.svg` (`14×14`, `topMargin: 5`),
+    // and `"Cover"` (`OverlineRegular10`, `bottomMargin: 5`).
     let mut cover_clicked = false;
     let cover_hit = layout.cover.intersect(canvas_clip);
     if cover_hit.is_positive() {
@@ -7366,6 +7372,7 @@ fn show_main_track_content(
         } else {
             Color32::from_rgb(0x3B, 0x3B, 0x3B)
         };
+        let cover_inner = compute_cover_inner_layout(layout.cover);
         ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_clip), |ui| {
             ui.set_clip_rect(canvas_clip);
             ui.painter().rect_filled(layout.cover, CornerRadius::same(4), cover_bg);
@@ -7375,21 +7382,18 @@ fn show_main_track_content(
                 3.5,
                 1.0,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                2.0,
-                2.0,
+                1.0,
+                3.0,
             );
             ui.painter().image(
                 editor_icons.th_cover_edit.id(),
-                Rect::from_center_size(
-                    Pos2::new(layout.cover.center().x.round(), layout.cover.min.y + 12.0),
-                    Vec2::splat(14.0),
-                ),
+                cover_inner.icon_rect,
                 uv,
                 Color32::WHITE,
             );
             cleartype_text.paint_center_w(
                 ui,
-                Pos2::new(layout.cover.center().x.round(), layout.cover.min.y + 27.0),
+                cover_inner.label_center,
                 "Cover",
                 10.0,
                 CtWeight::Regular,
@@ -7483,9 +7487,12 @@ fn show_main_track_content(
         // L1587-1693 + `VECreator.dll` `0x182a0b460`/`0x182a0b530` log dB curve + `0x182a0889a` `SizeVerCursor`).
         let mut live_clip = clip.clone();
         let has_audio_strip = asset.kind != MediaAssetKind::Photo;
-        let wave_h = waveform_size.waveform_height_px(clip_rect.height(), 17.0);
+        let wave_h = waveform_size.waveform_height_px(clip_rect.height(), TIMELINE_CLIP_HEAD_H);
         let wave_rect = Rect::from_min_max(
-            Pos2::new(clip_rect.min.x, (clip_rect.max.y - wave_h).max(clip_rect.min.y + 17.0)),
+            Pos2::new(
+                clip_rect.min.x,
+                (clip_rect.max.y - wave_h).max(clip_rect.min.y + TIMELINE_CLIP_HEAD_H),
+            ),
             clip_rect.max,
         );
         let mut vol_hovered_or_dragged = false;
@@ -7841,8 +7848,10 @@ fn push_crisp_quad(mesh: &mut egui::Mesh, rect: Rect, color: Color32) {
     mesh.add_triangle(base, base + 2, base + 3);
 }
 
-/// Paints one Timeline video clip block (`MainTimeLineSegmentVideo.qml`): `#13595E` `17px` title bar
-/// with filename + `HH:MM:SS:FF` timecode pills, tiled filmstrip, `#004D52` audio waveform strip
+const TIMELINE_CLIP_HEAD_H: f32 = 18.0; // `MainTimeLineSegmentVideo.qml` L2831-2833 (`topMargin: 2 + height: 16`), aligning thumbnail top with `Cover`.
+
+/// Paints one Timeline video clip block (`MainTimeLineSegmentVideo.qml`): `#004D52` `18px` title bar
+/// with `#1A5F64` filename + `HH:MM:SS:FF` timecode pills, tiled filmstrip, `#004D52` audio waveform strip
 /// with `#00777E` / `#F08A34` / `#EA3223` peak-colored bars, and `SegmentKeyFrameAudioLine`.
 #[allow(clippy::too_many_arguments)]
 fn paint_timeline_clip(
@@ -7857,13 +7866,12 @@ fn paint_timeline_clip(
     ui_state: &EditorUiState,
     cleartype_text: &mut ClearTypeTextCache,
 ) {
-    const HEAD_H: f32 = 17.0;
-    let wave_h = waveform_size.waveform_height_px(rect.height(), HEAD_H);
-    let strip_h = (rect.height() - HEAD_H - wave_h).max(0.0);
-    let head_bg = Color32::from_rgb(0x13, 0x59, 0x5E);
-    let pill_bg = Color32::from_rgb(0x21, 0x6E, 0x74);
+    let wave_h = waveform_size.waveform_height_px(rect.height(), TIMELINE_CLIP_HEAD_H);
+    let strip_h = (rect.height() - TIMELINE_CLIP_HEAD_H - wave_h).max(0.0);
+    let head_bg = WAVE_STRIP_BG;
+    let pill_bg = Color32::from_rgb(0x1A, 0x5F, 0x64);
     let wave_bg = WAVE_STRIP_BG;
-    let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
+    let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TIMELINE_CLIP_HEAD_H));
     let strip = Rect::from_min_size(Pos2::new(rect.min.x, head.max.y), Vec2::new(rect.width(), strip_h));
     let wave = Rect::from_min_max(Pos2::new(rect.min.x, strip.max.y), rect.max);
 
@@ -7873,17 +7881,17 @@ fn paint_timeline_clip(
     }
     ui.painter().rect_filled(wave, CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, wave_bg);
 
-    // Title pills: `[filename]` `[HH:MM:SS:FF]` matching CapCut 9.9 (`MainTimeLineSegmentVideo.qml`),
-    // pinned cleanly inside the visible left edge when zoomed in and scrolled horizontally.
+    // Title pills: `[filename]` `[HH:MM:SS:FF]` matching CapCut (`MainTimeLineSegmentVideo.qml` L2829-2833:
+    // `leftMargin: 4`, `topMargin: 2`, `pill_h: 14`, pinned cleanly when scrolled).
     let vis_clip = rect.intersect(ui.clip_rect());
     let fg = Color32::from_rgb(0xF0, 0xF0, 0xF0);
     let tc = ImportedMediaAsset::format_timecode(clip.duration_secs(), asset.fps);
     let name_w = cleartype_text.measure_width(ui, &asset.file_name, 10.0, CtWeight::Regular, fg, pill_bg);
     let tc_w = cleartype_text.measure_width(ui, &tc, 10.0, CtWeight::Regular, fg, pill_bg);
     let pill_y = (head.min.y + 2.0).round();
-    let pill_h = 13.0;
-    let pill_left = (rect.min.x.max(vis_clip.min.x) + 3.0)
-        .min((rect.max.x - name_w - 9.0).max(rect.min.x + 3.0))
+    let pill_h = 14.0;
+    let pill_left = (rect.min.x.max(vis_clip.min.x) + 4.0)
+        .min((rect.max.x - name_w - 10.0).max(rect.min.x + 4.0))
         .round();
     let name_pill = Rect::from_min_size(
         Pos2::new(pill_left, pill_y),
@@ -10191,18 +10199,34 @@ fn paint_small_chevron(painter: &egui::Painter, center: Pos2, expanded: bool, co
     painter.add(Shape::line(pts, stroke));
 }
 
-/// Paints a clean dashed rounded rectangle matching Qt `QUIShapeRectangle` `ShapePath.DashLine`.
-fn paint_dashed_rounded_rect(
-    painter: &egui::Painter,
+/// Interior geometry of the `38×38` timeline `Cover` tile (`MainTimeLineMainTrackInnerHeader.qml` L406-435):
+/// `14×14` edit icon anchored at `topMargin: 5` and `"Cover"` (`OverlineRegular10`) at `bottomMargin: 5`.
+#[derive(Debug, Clone, Copy)]
+struct CoverInnerLayout {
+    icon_rect: Rect,
+    label_center: Pos2,
+}
+
+fn compute_cover_inner_layout(cover: Rect) -> CoverInnerLayout {
+    let cx = cover.center().x.round();
+    CoverInnerLayout {
+        icon_rect: Rect::from_min_size(Pos2::new((cx - 7.0).round(), cover.min.y + 5.0), Vec2::splat(14.0)),
+        // `OverlineRegular10` (`14px` line height) anchored at `bottomMargin: 5`:
+        // `cover.max.y - 5.0 - 7.0 = cover.min.y + 26.0` (baseline at `cover.max.y - 9.0`).
+        label_center: Pos2::new(cx, cover.max.y - 12.0),
+    }
+}
+
+/// Computes unfeathered axis-aligned quads and diagonal arc segments for a dashed rounded rectangle
+/// (`QUIShapeRectangle` `ShapePath.DashLine`).
+fn collect_dashed_rounded_rect_primitives(
     rect: Rect,
     radius: f32,
     stroke_w: f32,
-    color: Color32,
     dash_len: f32,
     gap_len: f32,
-) {
+) -> (Vec<Rect>, Vec<[Pos2; 2]>) {
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
-    let stroke = Stroke::new(stroke_w, color);
     let mut poly: Vec<Pos2> = Vec::with_capacity(48);
     let corners = [
         (Pos2::new(rect.max.x - r, rect.min.y + r), -std::f32::consts::FRAC_PI_2, 0.0),
@@ -10221,6 +10245,10 @@ fn paint_dashed_rounded_rect(
     }
 
     let pattern = dash_len + gap_len;
+    let half_w = stroke_w * 0.5;
+    let crisp_axis_quads = stroke_w <= 1.25;
+    let mut quads = Vec::new();
+    let mut segments = Vec::new();
     let mut dist = 0.0_f32;
     for seg in poly.windows(2) {
         let a = seg[0];
@@ -10229,6 +10257,8 @@ fn paint_dashed_rounded_rect(
         if seg_len < 0.01 {
             continue;
         }
+        let is_horiz = (a.y - b.y).abs() < 0.01;
+        let is_vert = (a.x - b.x).abs() < 0.01;
         let dir = (b - a) / seg_len;
         let mut cursor = 0.0_f32;
         while cursor < seg_len {
@@ -10239,10 +10269,53 @@ fn paint_dashed_rounded_rect(
             if in_dash && step > 0.2 {
                 let p0 = a + dir * cursor;
                 let p1 = a + dir * (cursor + step);
-                painter.line_segment([p0, p1], stroke);
+                if crisp_axis_quads && (is_horiz || is_vert) {
+                    let q = if is_horiz {
+                        Rect::from_min_max(
+                            Pos2::new(p0.x.min(p1.x), p0.y - half_w),
+                            Pos2::new(p0.x.max(p1.x), p0.y + half_w),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            Pos2::new(p0.x - half_w, p0.y.min(p1.y)),
+                            Pos2::new(p0.x + half_w, p0.y.max(p1.y)),
+                        )
+                    };
+                    quads.push(q);
+                } else {
+                    segments.push([p0, p1]);
+                }
             }
             cursor += step;
             dist += step;
+        }
+    }
+    (quads, segments)
+}
+
+/// Paints a clean dashed rounded rectangle matching Qt `QUIShapeRectangle` `ShapePath.DashLine`.
+fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    stroke_w: f32,
+    color: Color32,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    let (quads, segments) =
+        collect_dashed_rounded_rect_primitives(rect, radius, stroke_w, dash_len, gap_len);
+    if !quads.is_empty() {
+        let mut mesh = egui::Mesh::default();
+        for q in quads {
+            push_crisp_quad(&mut mesh, q, color);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    if !segments.is_empty() {
+        let stroke = Stroke::new(stroke_w, color);
+        for seg in segments {
+            painter.line_segment(seg, stroke);
         }
     }
 }
@@ -10611,7 +10684,14 @@ mod tests {
         let main = compute_main_track_layout(panel, &exp, TrackHeightMode::Default.clip_height_px(), 0.0);
         assert_eq!(main.lane.height(), 74.0);
         assert_eq!(main.cover.size(), Vec2::splat(38.0));
-        assert_eq!(main.cover.max.x, exp.playhead_min_x - 8.0);
+        assert_eq!(main.cover.min.x - exp.header_divider.max.x, 4.0);
+        assert_eq!(exp.playhead_min_x - main.cover.max.x, 8.0);
+        assert_eq!(main.cover.min.y - main.lane.min.y, TIMELINE_CLIP_HEAD_H);
+        assert_eq!(main.lane.max.y - main.cover.max.y, TIMELINE_CLIP_HEAD_H);
+        let main_folded = compute_main_track_layout(panel, &folded_pop, TrackHeightMode::Default.clip_height_px(), 0.0);
+        assert_eq!(main_folded.cover.size(), Vec2::splat(38.0));
+        assert_eq!(main_folded.cover.min.x - folded_pop.header_divider.max.x, 4.0);
+        assert_eq!(folded_pop.playhead_min_x - main_folded.cover.max.x, 8.0);
         assert_eq!(
             compute_main_track_layout(panel, &exp, TrackHeightMode::Short.clip_height_px(), 0.0).lane.height(),
             50.0
@@ -10620,9 +10700,9 @@ mod tests {
             compute_main_track_layout(panel, &exp, TrackHeightMode::Tall.clip_height_px(), 0.0).lane.height(),
             102.0
         );
-        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, 17.0), 16.0);
-        assert_eq!(AudioWaveformSize::Pct60.waveform_height_px(74.0, 17.0), 34.0);
-        assert_eq!(AudioWaveformSize::Pct100.waveform_height_px(74.0, 17.0), 57.0);
+        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, TIMELINE_CLIP_HEAD_H), 16.0);
+        assert_eq!(AudioWaveformSize::Pct60.waveform_height_px(74.0, TIMELINE_CLIP_HEAD_H), 34.0);
+        assert_eq!(AudioWaveformSize::Pct100.waveform_height_px(74.0, TIMELINE_CLIP_HEAD_H), 56.0);
 
         // 3. Drag-out threshold (`VEDataItem.qml` `LongPressMouseArea` + Qt DnD) starts after `6px`
         //    movement for both unselected and already-selected cards (even inside card bounds),
@@ -11084,5 +11164,55 @@ mod tests {
         assert_eq!(mesh.indices.len(), 12);
         assert_eq!(mesh.vertices[0].color, WAVE_BAR_WARN_ORANGE);
         assert_eq!(mesh.vertices[4].color, WAVE_BAR_CLIP_RED);
+    }
+
+    #[test]
+    fn timeline_cover_metrics_and_spacing_match_capcut_rea() {
+        // Exact CapCut 10.0/9.9 `MainTimeLine.qml` + `MainTimeLineMainTrackInnerHeader.qml` +
+        // `VECContext.timelineOffset = 50.0` (`!ai_rough_cut_abtest`) geometry, even under fractional panel origins.
+        for x_off in [8.0_f32, 8.4, 8.6] {
+            let panel = Rect::from_min_size(Pos2::new(x_off, 368.0), Vec2::new(848.0, 274.0));
+            let tb = Rect::from_min_size(panel.min, Vec2::new(panel.width(), 32.0));
+            for folded in [false, true] {
+                let canvas = compute_timeline_canvas_layout_ex(panel, tb, 0.0, folded, true);
+                let main = compute_main_track_layout(
+                    panel,
+                    &canvas,
+                    TrackHeightMode::Default.clip_height_px(),
+                    0.0,
+                );
+                assert_eq!(main.cover.size(), Vec2::splat(38.0));
+                assert_eq!(main.cover.min.x - canvas.header_divider.max.x, 4.0);
+                assert_eq!(canvas.playhead_min_x - main.cover.max.x, 8.0);
+                assert_eq!(canvas.playhead_min_x - canvas.header_divider.max.x, 50.0);
+                assert_eq!(main.cover.min.y - main.lane.min.y, TIMELINE_CLIP_HEAD_H);
+                assert_eq!(main.lane.max.y - main.cover.max.y, TIMELINE_CLIP_HEAD_H);
+            }
+        }
+
+        // Inside `38×38` `Cover` tile (`y=37..75` matching CapCut crop `y=37..74`):
+        // - `14×14` edit icon sits at `topMargin: 5` (`y=42..56`)
+        // - `"Cover"` (`OverlineRegular10`) sits at `bottomMargin: 5` (`center.y = 63`, DirectWrite baseline `y=67` / ink `y=60..66`).
+        let cover = Rect::from_min_size(Pos2::new(17.0, 37.0), Vec2::splat(38.0));
+        let inner = compute_cover_inner_layout(cover);
+        assert_eq!(inner.icon_rect, Rect::from_min_size(Pos2::new(29.0, 42.0), Vec2::splat(14.0)));
+        assert_eq!(inner.label_center, Pos2::new(36.0, 63.0));
+
+        // Border `dashPattern: [1, 3]` emits crisp `1×1` axis-aligned quads spaced at `4px` stride (`1px` dash, `3px` gap).
+        let (quads, _) = collect_dashed_rounded_rect_primitives(cover.shrink(0.5), 3.5, 1.0, 1.0, 3.0);
+        let top_row: Vec<Rect> = quads
+            .into_iter()
+            .filter(|q| (q.min.y - 37.0).abs() < 0.01 && (q.max.y - 38.0).abs() < 0.01)
+            .collect();
+        assert!(top_row.len() >= 6, "expected dotted [1,3] dashes on top edge, got {}", top_row.len());
+        for q in &top_row {
+            assert!((q.width() - 1.0).abs() < 1e-3 && (q.height() - 1.0).abs() < 1e-3);
+        }
+        // Adjacent dashes along top edge are spaced 4px apart (1px dash + 3px gap).
+        let mut xs: Vec<f32> = top_row.iter().map(|q| q.min.x).collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in xs.windows(2) {
+            assert!((pair[1] - pair[0] - 4.0).abs() < 0.05, "unexpected dash spacing: {pair:?}");
+        }
     }
 }
