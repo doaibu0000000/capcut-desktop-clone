@@ -3057,30 +3057,32 @@ fn show_media_panel(
         && state.selected_tree_child == MediaTreeChild::Media
         && !state.imported_media.is_empty()
     {
-        // CapCut `LocalMediaImport2.qml` populated view:
-        // Normal toolbar ([+ Import] [Record] ... Q | Grid/List | Sort v | Filter v)
-        // OR Search toolbar ([Q Search media] [Filter v]),
-        // Filter breadcrumb (`All` / `Video` / `Audio` / `Image`),
-        // Grid or Filmstrip List view, and bottom 41px `AI clipper` bar.
-        let top_y = (content_rect.min.y + 10.0).round();
-        let left_x = (content_rect.min.x + 12.0).round();
-        let btn_h = 24.0;
+        // CapCut 10.0 `LocalMediaImport.qml` populated toolbar:
+        // Left: `+ Import` (`72×24`, `#3B3B3B`, dashed `[1,2]` -> `[2,1]` border, 12px cyan `+`, `5px` gap)
+        //       + `8px` gap + `Record` (`64×24`, `#3B3B3B`, 14×14 camera, `#FFFFFF` label).
+        // Right (`rightFunctionBar`, `width: 130`, `rightMargin: 12`):
+        //       `Search` (`24×24`) `sep` (`1×8`) | `sep_ai` | `Grid/List` (`24×24`) | `Sort v` (`32×24`) | `Filter v` (`32×24`).
+        let tb_layout = compute_media_toolbar_layout(content_rect);
+        let top_y = tb_layout.top_y;
+        let left_x = tb_layout.left_x;
+        let btn_h = tb_layout.btn_h;
         let bar_cy = (top_y + btn_h * 0.5).round();
 
         // Rightmost `Filter v` button is present in both normal & search modes.
-        let filter_rect = Rect::from_min_size(
-            Pos2::new((content_rect.max.x - 10.0 - 28.0).round(), top_y),
-            Vec2::new(28.0, btn_h),
-        );
-        let mut imp_btn_rect = Rect::NOTHING;
-        let mut sort_btn_rect = Rect::NOTHING;
-        let mut toolbar_blank_gap = Rect::NOTHING;
+        let filter_rect = tb_layout.filter_btn;
+        let imp_btn_rect = tb_layout.import_btn;
+        let sort_btn_rect = tb_layout.sort_btn.unwrap_or(filter_rect);
+        let toolbar_blank_gap = if ui_state.media_search_open {
+            Rect::NOTHING
+        } else {
+            tb_layout.blank_gap
+        };
 
         if ui_state.media_search_open {
             // CapCut `MaterialAISearchBar` (`Search media` + right `Filter v` button).
             let search_rect = Rect::from_min_max(
                 Pos2::new(left_x, top_y),
-                Pos2::new((filter_rect.min.x - 3.0).max(left_x + 80.0), top_y + 26.0),
+                Pos2::new((filter_rect.min.x - 4.0).max(left_x + 80.0), top_y + btn_h),
             );
             let search_bg = Color32::from_rgb(0x14, 0x14, 0x14);
             ui.painter().rect(
@@ -3113,10 +3115,10 @@ fn show_media_panel(
                 );
             }
             let edit_rect = Rect::from_min_max(
-                Pos2::new((search_rect.min.x + 20.0).round(), (search_rect.min.y + 6.0).round()),
+                Pos2::new((search_rect.min.x + 20.0).round(), (search_rect.min.y + 5.0).round()),
                 Pos2::new(
                     (search_rect.max.x - if is_empty { 6.0 } else { 22.0 }).max(search_rect.min.x + 24.0),
-                    (search_rect.max.y - 4.0).round(),
+                    (search_rect.max.y - 3.0).round(),
                 ),
             );
             let mut has_focus = false;
@@ -3154,7 +3156,7 @@ fn show_media_panel(
                 if blink_on {
                     ui.painter().rect_filled(
                         Rect::from_min_size(
-                            Pos2::new((search_rect.min.x + 20.0).round(), (search_rect.min.y + 7.0).round()),
+                            Pos2::new((search_rect.min.x + 20.0).round(), (search_rect.min.y + 6.0).round()),
                             Vec2::new(1.0, 12.0),
                         ),
                         CornerRadius::ZERO,
@@ -3195,40 +3197,54 @@ fn show_media_panel(
                 ui_state.media_search_open = false;
             }
         } else {
-            // Compact `[+ Import]` button (`70×24`, `#333337` + subtle dashed border matching CapCut).
-            imp_btn_rect = Rect::from_min_size(Pos2::new(left_x, top_y), Vec2::new(70.0, btn_h));
+            // Compact `[+ Import]` button (`72×24`, `LVColor.Fill_Button_Level2` `#3B3B3B`,
+            // hover `#4F4F4F`, subtle dashed `White1A` border `[2, 1]` from `dashPattern: [1, 2]`).
             let imp_btn_resp = ui.interact(imp_btn_rect, egui::Id::NULL.with("ed_imp_bar_btn"), Sense::click());
-            let imp_btn_bg = if imp_btn_resp.hovered() || ui_state.media_import_menu_open {
+            let imp_btn_bg = if imp_btn_resp.is_pointer_button_down_on() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                Color32::from_rgb(0x41, 0x41, 0x46)
+                Color32::from_rgb(0x30, 0x30, 0x30)
+            } else if imp_btn_resp.hovered() || ui_state.media_import_menu_open {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                Color32::from_rgb(0x4F, 0x4F, 0x4F)
             } else {
-                Color32::from_rgb(0x33, 0x33, 0x37)
+                Color32::from_rgb(0x3B, 0x3B, 0x3B)
             };
-            ui.painter().rect_filled(imp_btn_rect, CornerRadius::same(4), imp_btn_bg);
+            ui.painter()
+                .rect_filled(imp_btn_rect.shrink(0.5), CornerRadius::same(4), imp_btn_bg);
             paint_dashed_rounded_rect(
                 ui.painter(),
                 imp_btn_rect.shrink(0.5),
                 3.5,
                 1.0,
-                Color32::from_rgb(0x49, 0x49, 0x4E),
-                1.5,
-                1.5,
+                Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 0x16),
+                2.0,
+                1.0,
             );
-            let imp_ic_c = Pos2::new((imp_btn_rect.min.x + 14.0).round(), imp_btn_rect.center().y.round());
+            let imp_label_w = cleartype_text.measure_width(
+                ui,
+                "Import",
+                12.0,
+                CtWeight::SemiBold,
+                rgb(EditorPalette::TEXT_PRIMARY),
+                imp_btn_bg,
+            );
+            let imp_row_w = (12.0 + 5.0 + imp_label_w).round();
+            let imp_row_x = (imp_btn_rect.min.x + (imp_btn_rect.width() - imp_row_w) * 0.5).round();
+            let imp_ic_c = Pos2::new((imp_row_x + 6.0).round(), bar_cy);
             ui.painter()
-                .circle_filled(imp_ic_c, 6.5, rgb(EditorPalette::BRAND_CYAN));
+                .circle_filled(imp_ic_c, 6.0, rgb(EditorPalette::BRAND_CYAN));
             ui.painter().image(
-                editor_icons.import_plus.id(),
-                Rect::from_center_size(imp_ic_c, Vec2::splat(11.0)),
+                editor_icons.media_bar_import_plus.id(),
+                Rect::from_center_size(imp_ic_c, Vec2::splat(12.0)),
                 uv,
                 Color32::WHITE,
             );
             cleartype_text.paint_left_center_w(
                 ui,
-                Pos2::new((imp_ic_c.x + 9.0).round(), imp_ic_c.y),
+                Pos2::new((imp_row_x + 12.0 + 5.0).round(), bar_cy),
                 "Import",
-                11.0,
-                CtWeight::Medium,
+                12.0,
+                CtWeight::SemiBold,
                 rgb(EditorPalette::TEXT_PRIMARY),
                 imp_btn_bg,
             );
@@ -3238,80 +3254,93 @@ fn show_media_panel(
                 ui_state.media_filter_menu_open = false;
             }
 
-            // Compact `[Record]` button (`66×24`, `#333337`).
-            let rec_btn_rect = Rect::from_min_size(
-                Pos2::new((imp_btn_rect.max.x + 7.0).round(), top_y),
-                Vec2::new(66.0, btn_h),
-            );
+            // Compact `[Record]` button (`64×24`, `VEShellButton` `LVColor.White0A_Btn_Level2` `#3B3B3B`).
+            let rec_btn_rect = tb_layout.record_btn;
             let rec_btn_resp = ui.interact(rec_btn_rect, egui::Id::NULL.with("ed_rec_bar_btn"), Sense::click());
-            let rec_btn_bg = if rec_btn_resp.hovered() {
+            let rec_btn_bg = if rec_btn_resp.is_pointer_button_down_on() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                Color32::from_rgb(0x41, 0x41, 0x46)
+                Color32::from_rgb(0x30, 0x30, 0x30)
+            } else if rec_btn_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                Color32::from_rgb(0x4F, 0x4F, 0x4F)
             } else {
-                Color32::from_rgb(0x33, 0x33, 0x37)
+                Color32::from_rgb(0x3B, 0x3B, 0x3B)
             };
             ui.painter().rect_filled(rec_btn_rect, CornerRadius::same(4), rec_btn_bg);
             ui.painter().image(
-                editor_icons.record.id(),
+                editor_icons.media_bar_record.id(),
                 Rect::from_center_size(
-                    Pos2::new((rec_btn_rect.min.x + 13.0).round(), rec_btn_rect.center().y.round()),
-                    Vec2::splat(13.0),
+                    Pos2::new((rec_btn_rect.min.x + 11.0).round(), bar_cy),
+                    Vec2::splat(14.0),
                 ),
                 uv,
-                Color32::from_rgb(0xE0, 0xE0, 0xE5),
+                Color32::WHITE,
             );
             cleartype_text.paint_left_center_w(
                 ui,
-                Pos2::new((rec_btn_rect.min.x + 23.0).round(), rec_btn_rect.center().y.round()),
+                Pos2::new((rec_btn_rect.min.x + 20.0).round(), bar_cy),
                 "Record",
-                11.0,
-                CtWeight::Medium,
-                rgb(EditorPalette::TEXT_PRIMARY),
+                12.0,
+                CtWeight::SemiBold,
+                Color32::WHITE,
                 rec_btn_bg,
             );
             if rec_btn_resp.clicked() {
                 ui_state.show_toast("Screen & camera recorder ready", now);
             }
 
-            // Right cluster with `1px #38383C` separators: [Search] | [Grid/List] | [Sort v] | [Filter v].
-            let sep_col = Color32::from_rgb(0x38, 0x38, 0x3C);
-            let draw_sep = |x: f32| {
-                ui.painter().vline(x.round(), (bar_cy - 5.0)..=(bar_cy + 5.0), Stroke::new(1.0, sep_col));
+            // Crisp `1×8` vertical dividers matching `LocalMediaImport.qml` (`sep` `White0A` `#373737`,
+            // `MaterialIconSeparation` `rgba(255,255,255,0.12)` `#404040`).
+            let paint_crisp_sep = |sep_rect: Option<Rect>, color: Color32| {
+                if let Some(sr) = sep_rect {
+                    let mut mesh = egui::Mesh::default();
+                    push_crisp_quad(&mut mesh, sr, color);
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                }
             };
+            paint_crisp_sep(tb_layout.sep_search, Color32::from_rgb(0x37, 0x37, 0x37));
+            paint_crisp_sep(tb_layout.sep_ai_leading, Color32::from_rgb(0x40, 0x40, 0x40));
+            paint_crisp_sep(tb_layout.sep_view_sort, Color32::from_rgb(0x40, 0x40, 0x40));
+            paint_crisp_sep(Some(tb_layout.sep_sort_filter), Color32::from_rgb(0x40, 0x40, 0x40));
 
-            // Separator left of Filter.
-            draw_sep(filter_rect.min.x - 4.0);
-
-            // Sort (`≡↓ v`) button (`28×24`).
-            sort_btn_rect = Rect::from_min_size(
-                Pos2::new((filter_rect.min.x - 8.0 - 28.0).round(), top_y),
-                Vec2::new(28.0, btn_h),
-            );
-            if sort_btn_rect.min.x > rec_btn_rect.max.x + 4.0 {
-                let sresp = ui.interact(sort_btn_rect, egui::Id::NULL.with("ed_mbar_sort"), Sense::click());
-                if sresp.hovered() || ui_state.media_sort_menu_open {
+            // Sort (`≡↓ v`) button (`32×24`: `material_order_left.svg` `20×20` + `compose_right_down.svg` `8×16`).
+            if let Some(s_rect) = tb_layout.sort_btn {
+                let sresp = ui.interact(s_rect, egui::Id::NULL.with("ed_mbar_sort"), Sense::click());
+                if sresp.is_pointer_button_down_on() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     ui.painter().rect_filled(
-                        sort_btn_rect,
+                        s_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x1A),
+                    );
+                } else if sresp.hovered() || ui_state.media_sort_menu_open {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        s_rect,
                         CornerRadius::same(4),
                         if ui_state.media_sort_menu_open {
-                            Color32::from_rgb(0x42, 0x42, 0x46)
+                            Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 0x26)
                         } else {
-                            Color32::from_rgb(0x34, 0x34, 0x39)
+                            Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 0x1F)
                         },
                     );
                 }
                 ui.painter().image(
                     editor_icons.media_bar_sort.id(),
-                    Rect::from_center_size(Pos2::new((sort_btn_rect.min.x + 10.0).round(), bar_cy), Vec2::splat(16.0)),
+                    Rect::from_center_size(Pos2::new((s_rect.min.x + 12.0).round(), bar_cy), Vec2::splat(20.0)),
                     uv,
                     Color32::WHITE,
                 );
-                paint_small_chevron(
-                    ui.painter(),
-                    Pos2::new((sort_btn_rect.max.x - 5.0).round(), bar_cy),
-                    ui_state.media_sort_menu_open,
-                    Color32::from_rgb(0xB8, 0xB8, 0xBE),
+                let sort_arrow = if ui_state.media_sort_menu_open {
+                    editor_icons.media_bar_compose_up.id()
+                } else {
+                    editor_icons.media_bar_compose_down.id()
+                };
+                ui.painter().image(
+                    sort_arrow,
+                    Rect::from_center_size(Pos2::new((s_rect.min.x + 26.0).round(), bar_cy), Vec2::new(8.0, 16.0)),
+                    uv,
+                    Color32::WHITE,
                 );
                 if sresp.clicked() {
                     ui_state.media_sort_menu_open = !ui_state.media_sort_menu_open;
@@ -3320,19 +3349,23 @@ fn show_media_panel(
                 }
             }
 
-            // Separator left of Sort.
-            draw_sep(sort_btn_rect.min.x - 4.0);
-
-            // Grid / List view toggle (`22×24`) + compact `"List"` / `"Grid"` tooltip on hover.
-            let view_rect = Rect::from_min_size(
-                Pos2::new((sort_btn_rect.min.x - 8.0 - 22.0).round(), top_y),
-                Vec2::new(22.0, btn_h),
-            );
-            if view_rect.min.x > rec_btn_rect.max.x + 4.0 {
+            // Grid / List view toggle (`24×24`, `view_mode_grid.svg` / `view_mode_list.svg` `20×20`).
+            if let Some(view_rect) = tb_layout.view_btn {
                 let vresp = ui.interact(view_rect, egui::Id::NULL.with("ed_mbar_view"), Sense::click());
-                if vresp.hovered() {
+                if vresp.is_pointer_button_down_on() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(view_rect, CornerRadius::same(4), Color32::from_rgb(0x3C, 0x3C, 0x40));
+                    ui.painter().rect_filled(
+                        view_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x1A),
+                    );
+                } else if vresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        view_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 0x1F),
+                    );
                     let tip = if ui_state.media_list_mode { "List" } else { "Grid" };
                     let tip_bg = Color32::from_rgb(0x14, 0x14, 0x16);
                     let tip_w = cleartype_text.measure_width(ui, tip, 10.5, CtWeight::Regular, Color32::WHITE, tip_bg) + 14.0;
@@ -3360,7 +3393,7 @@ fn show_media_panel(
                 };
                 ui.painter().image(
                     vtex,
-                    Rect::from_center_size(view_rect.center(), Vec2::splat(16.0)),
+                    Rect::from_center_size(view_rect.center(), Vec2::splat(20.0)),
                     uv,
                     Color32::WHITE,
                 );
@@ -3369,23 +3402,27 @@ fn show_media_panel(
                 }
             }
 
-            // Separator left of Grid/List.
-            draw_sep(view_rect.min.x - 4.0);
-
-            // Search button (`22×24`).
-            let srch_rect = Rect::from_min_size(
-                Pos2::new((view_rect.min.x - 8.0 - 22.0).round(), top_y),
-                Vec2::new(22.0, btn_h),
-            );
-            if srch_rect.min.x > rec_btn_rect.max.x + 2.0 {
+            // Search button (`24×24`, `HomeScene/resources/searchBtn.svg` `25×25`).
+            if let Some(srch_rect) = tb_layout.search_btn {
                 let qresp = ui.interact(srch_rect, egui::Id::NULL.with("ed_mbar_search"), Sense::click());
-                if qresp.hovered() {
+                if qresp.is_pointer_button_down_on() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(srch_rect, CornerRadius::same(4), Color32::from_rgb(0x34, 0x34, 0x39));
+                    ui.painter().rect_filled(
+                        srch_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgb(0x1C, 0x1C, 0x1E),
+                    );
+                } else if qresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        srch_rect,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 0x14),
+                    );
                 }
                 ui.painter().image(
-                    editor_icons.media_bar_search.id(),
-                    Rect::from_center_size(srch_rect.center(), Vec2::splat(15.0)),
+                    editor_icons.media_bar_search_btn.id(),
+                    srch_rect,
                     uv,
                     Color32::WHITE,
                 );
@@ -3397,46 +3434,53 @@ fn show_media_panel(
                     ui_state.media_import_menu_open = false;
                 }
             }
-            // CapCut `LocalMediaImport2.qml:1843-1857`: explicit empty gap between `[Record]` and `[Search]`
-            // calls `cancelAllSelectedItem()` + `endPreview()` on click.
-            let gap_right = if srch_rect.min.x > rec_btn_rect.max.x + 2.0 {
-                srch_rect.min.x - 2.0
-            } else {
-                view_rect.min.x - 2.0
-            };
-            if gap_right > rec_btn_rect.max.x + 2.0 {
-                toolbar_blank_gap = Rect::from_min_max(
-                    Pos2::new(rec_btn_rect.max.x + 2.0, content_rect.min.y),
-                    Pos2::new(gap_right, top_y + btn_h + 4.0),
-                );
-            }
         }
 
-        // Rightmost `Filter v` button (`28×24`, always rendered in both normal & search modes).
+        // Rightmost `Filter v` button (`MaterialCommonFilterButton`: `32×24`, `filter_left.svg` `20×20`
+        // + `compose_right_down.svg` `8×16`, always rendered in both normal & search modes).
         let fresp = ui.interact(filter_rect, egui::Id::NULL.with("ed_mbar_filter"), Sense::click());
-        if fresp.hovered() || ui_state.media_filter_menu_open {
+        if fresp.is_pointer_button_down_on() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                filter_rect,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x1A),
+            );
+        } else if fresp.hovered() || ui_state.media_filter_menu_open {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             ui.painter().rect_filled(
                 filter_rect,
                 CornerRadius::same(4),
                 if ui_state.media_filter_menu_open {
-                    Color32::from_rgb(0x42, 0x42, 0x46)
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x26)
                 } else {
-                    Color32::from_rgb(0x34, 0x34, 0x39)
+                    Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x1F)
                 },
             );
         }
+        let filter_active = ui_state.media_filter_kind != 0;
+        let filter_tex = if filter_active {
+            editor_icons.media_bar_filter_active.id()
+        } else {
+            editor_icons.media_bar_filter.id()
+        };
         ui.painter().image(
-            editor_icons.filter_funnel_bars.id(),
-            Rect::from_center_size(Pos2::new((filter_rect.min.x + 10.0).round(), bar_cy), Vec2::splat(15.0)),
+            filter_tex,
+            Rect::from_center_size(Pos2::new((filter_rect.min.x + 12.0).round(), bar_cy), Vec2::splat(20.0)),
             uv,
             Color32::WHITE,
         );
-        paint_small_chevron(
-            ui.painter(),
-            Pos2::new((filter_rect.max.x - 5.0).round(), bar_cy),
-            ui_state.media_filter_menu_open,
-            Color32::from_rgb(0xB8, 0xB8, 0xBE),
+        let filter_arrow = match (filter_active, ui_state.media_filter_menu_open) {
+            (false, false) => editor_icons.media_bar_compose_down.id(),
+            (false, true) => editor_icons.media_bar_compose_up.id(),
+            (true, false) => editor_icons.media_bar_compose_down_cyan.id(),
+            (true, true) => editor_icons.media_bar_compose_up_cyan.id(),
+        };
+        ui.painter().image(
+            filter_arrow,
+            Rect::from_center_size(Pos2::new((filter_rect.min.x + 26.0).round(), bar_cy), Vec2::new(8.0, 16.0)),
+            uv,
+            Color32::WHITE,
         );
         if fresp.clicked() {
             ui_state.media_filter_menu_open = !ui_state.media_filter_menu_open;
@@ -3444,10 +3488,10 @@ fn show_media_panel(
             ui_state.media_import_menu_open = false;
         }
 
-        // Active filter breadcrumb (`All` / `Video` / `Audio` / `Image`).
+        // Active filter breadcrumb (`All` / `Video` / `Audio` / `Image`, `Breadcrumb` `topMargin: 48, height: 16`).
         let filter_labels = ["All", "Video", "Audio", "Image"];
         let active_filter_label = filter_labels[ui_state.media_filter_kind.min(3)];
-        let all_y = (top_y + 36.0).round();
+        let all_y = (content_rect.min.y + 48.0 + 8.0).round();
         cleartype_text.paint_left_center_w(
             ui,
             Pos2::new(left_x, all_y),
@@ -10217,6 +10261,125 @@ fn compute_cover_inner_layout(cover: Rect) -> CoverInnerLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MediaToolbarLayout {
+    top_y: f32,
+    left_x: f32,
+    btn_h: f32,
+    import_btn: Rect,
+    record_btn: Rect,
+    search_btn: Option<Rect>,
+    sep_search: Option<Rect>,
+    sep_ai_leading: Option<Rect>,
+    view_btn: Option<Rect>,
+    sep_view_sort: Option<Rect>,
+    sort_btn: Option<Rect>,
+    sep_sort_filter: Rect,
+    filter_btn: Rect,
+    blank_gap: Rect,
+}
+
+/// Computes exact CapCut 10.0 `LocalMediaImport.qml` populated toolbar rects for `content_rect`.
+fn compute_media_toolbar_layout(content_rect: Rect) -> MediaToolbarLayout {
+    let top_y = (content_rect.min.y + 12.0).round();
+    let left_x = (content_rect.min.x + 12.0).round();
+    let btn_h = 24.0;
+    let sep_top = top_y + 8.0;
+    let sep_rect = |slot_min_x: f32| -> Rect {
+        Rect::from_min_size(Pos2::new((slot_min_x + 4.0).round(), sep_top), Vec2::new(1.0, 8.0))
+    };
+
+    let import_btn = Rect::from_min_size(Pos2::new(left_x, top_y), Vec2::new(72.0, btn_h));
+    let record_btn = Rect::from_min_size(
+        Pos2::new((import_btn.max.x + 8.0).round(), top_y),
+        Vec2::new(64.0, btn_h),
+    );
+
+    // `rightFunctionBar` has `width: 130, rightMargin: 12` when wide enough; when `aiGroupButton` is
+    // hidden its 6 visible `Row` items occupy 115px (`sep(9)+grid(24)+sep(9)+sort(32)+sep(9)+filter(32)`),
+    // leaving 15px trailing space inside the 130px box. When narrower than 332px, drop the 15px pad.
+    let filter_right = if content_rect.width() >= 332.0 {
+        (content_rect.max.x - 12.0 - 15.0).round()
+    } else {
+        (content_rect.max.x - 12.0).round()
+    };
+
+    let filter_btn = Rect::from_min_size(
+        Pos2::new(filter_right - 32.0, top_y),
+        Vec2::new(32.0, btn_h),
+    );
+    let sep_sort_filter = sep_rect(filter_btn.min.x - 9.0);
+
+    let sort_cand = Rect::from_min_size(
+        Pos2::new(filter_btn.min.x - 9.0 - 32.0, top_y),
+        Vec2::new(32.0, btn_h),
+    );
+    let sort_btn = (sort_cand.min.x >= record_btn.max.x + 2.0).then_some(sort_cand);
+
+    let sep_vs_slot = sort_cand.min.x - 9.0;
+    let sep_view_sort = sort_btn.map(|_| sep_rect(sep_vs_slot));
+
+    let view_cand = Rect::from_min_size(
+        Pos2::new(sep_vs_slot - 24.0, top_y),
+        Vec2::new(24.0, btn_h),
+    );
+    let view_btn = (sort_btn.is_some() && view_cand.min.x >= record_btn.max.x + 2.0).then_some(view_cand);
+
+    let right_bar_min_x = if content_rect.width() >= 332.0 {
+        (view_cand.min.x - 9.0).round()
+    } else {
+        view_cand.min.x
+    };
+    let sep_ai_leading = (content_rect.width() >= 332.0 && view_btn.is_some())
+        .then(|| sep_rect(right_bar_min_x));
+
+    // `sep` (`width: 1`, `rightMargin: 2` left of `rightFunctionBar`) + `searchBtn` (`24×24`, `rightMargin: 2`).
+    let sep_s_cand = Rect::from_min_size(
+        Pos2::new((right_bar_min_x - 3.0).round(), sep_top),
+        Vec2::new(1.0, 8.0),
+    );
+    let search_cand = Rect::from_min_size(
+        Pos2::new((sep_s_cand.min.x - 2.0 - 24.0).round(), top_y),
+        Vec2::new(24.0, btn_h),
+    );
+    let (search_btn, sep_search) = if view_btn.is_some() && search_cand.min.x >= record_btn.max.x + 2.0 {
+        (Some(search_cand), Some(sep_s_cand))
+    } else {
+        (None, None)
+    };
+
+    let right_edge_x = search_btn
+        .map(|r| r.min.x)
+        .or_else(|| view_btn.map(|r| r.min.x))
+        .or_else(|| sort_btn.map(|r| r.min.x))
+        .unwrap_or(filter_btn.min.x);
+    let blank_gap = if right_edge_x - 2.0 > record_btn.max.x + 2.0 {
+        Rect::from_min_max(
+            Pos2::new(record_btn.max.x + 2.0, content_rect.min.y),
+            Pos2::new(right_edge_x - 2.0, top_y + btn_h + 4.0),
+        )
+    } else {
+        Rect::NOTHING
+    };
+
+    MediaToolbarLayout {
+        top_y,
+        left_x,
+        btn_h,
+        import_btn,
+        record_btn,
+        search_btn,
+        sep_search,
+        sep_ai_leading,
+        view_btn,
+        sep_view_sort,
+        sort_btn,
+        sep_sort_filter,
+        filter_btn,
+        blank_gap,
+    }
+}
+
 /// Computes unfeathered axis-aligned quads and diagonal arc segments for a dashed rounded rectangle
 /// (`QUIShapeRectangle` `ShapePath.DashLine`).
 fn collect_dashed_rounded_rect_primitives(
@@ -11213,6 +11376,67 @@ mod tests {
         xs.sort_by(|a, b| a.total_cmp(b));
         for pair in xs.windows(2) {
             assert!((pair[1] - pair[0] - 4.0).abs() < 0.05, "unexpected dash spacing: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn media_toolbar_layout_matches_capcut_rea() {
+        // Default Vertical layout Media content area (`x=130..470`, `width=340px`, right below `y=44`).
+        let wide_content = Rect::from_min_size(Pos2::new(130.0, 44.0), Vec2::new(340.0, 260.0));
+        let l = compute_media_toolbar_layout(wide_content);
+
+        assert_eq!(l.top_y, 56.0);
+        assert_eq!(l.left_x, 142.0);
+        assert_eq!(l.import_btn, Rect::from_min_size(Pos2::new(142.0, 56.0), Vec2::new(72.0, 24.0)));
+        assert_eq!(l.record_btn.min.x - l.import_btn.max.x, 8.0);
+        assert_eq!(l.record_btn, Rect::from_min_size(Pos2::new(222.0, 56.0), Vec2::new(64.0, 24.0)));
+
+        // CapCut `LocalMediaImport.qml` `rightFunctionBar` (`width: 130, rightMargin: 12`) + `sep` + `searchBtn`.
+        let srch = l.search_btn.expect("search icon visible at 340px content width");
+        let sep_s = l.sep_search.expect("search sep visible at 340px content width");
+        let sep_ai = l.sep_ai_leading.expect("leading rightFunctionBar sep visible at 340px width");
+        let view = l.view_btn.expect("grid/list icon visible at 340px width");
+        let sep_vs = l.sep_view_sort.expect("view/sort sep visible");
+        let sort = l.sort_btn.expect("sort button visible at 340px width");
+
+        assert_eq!(srch.size(), Vec2::new(24.0, 24.0));
+        assert_eq!(view.size(), Vec2::new(24.0, 24.0));
+        assert_eq!(sort.size(), Vec2::new(32.0, 24.0));
+        assert_eq!(l.filter_btn.size(), Vec2::new(32.0, 24.0));
+        assert_eq!(wide_content.max.x - l.filter_btn.max.x, 27.0); // 12px margin + 15px in 130px row
+        assert_eq!(l.filter_btn.min.x - sort.max.x, 9.0);
+        assert_eq!(sort.min.x - view.max.x, 9.0);
+        assert_eq!(sep_vs.size(), Vec2::new(1.0, 8.0));
+        assert_eq!(l.sep_sort_filter.size(), Vec2::new(1.0, 8.0));
+        assert_eq!(sep_ai.size(), Vec2::new(1.0, 8.0));
+        assert_eq!(sep_s.size(), Vec2::new(1.0, 8.0));
+        assert_eq!(sep_s.min.x - srch.max.x, 2.0);
+        assert!(srch.min.x > l.record_btn.max.x);
+        assert!(l.blank_gap.width() >= 9.0);
+
+        // Compact Default layout (`276px` content width): drops trailing 15px pad & search to prevent overlap.
+        let narrow_content = Rect::from_min_size(Pos2::new(128.0, 44.0), Vec2::new(276.0, 260.0));
+        let nl = compute_media_toolbar_layout(narrow_content);
+        assert_eq!(narrow_content.max.x - nl.filter_btn.max.x, 12.0);
+        let nview = nl.view_btn.expect("grid/list fits cleanly at 276px");
+        assert!(nl.search_btn.is_none());
+        assert!(nview.min.x >= nl.record_btn.max.x + 2.0);
+
+        // `+ Import` dashed border `[2, 1]` emits crisp `2×1` interior quads at `3px` stride along top edge.
+        let (quads, _) = collect_dashed_rounded_rect_primitives(l.import_btn.shrink(0.5), 3.5, 1.0, 2.0, 1.0);
+        let top_row: Vec<Rect> = quads
+            .into_iter()
+            .filter(|q| (q.min.y - 56.0).abs() < 0.01 && (q.max.y - 57.0).abs() < 0.01)
+            .collect();
+        let mut interior_xs: Vec<f32> = top_row
+            .iter()
+            .filter(|q| (q.width() - 2.0).abs() < 1e-3 && (q.height() - 1.0).abs() < 1e-3)
+            .map(|q| q.min.x)
+            .collect();
+        assert!(interior_xs.len() >= 18, "expected [2,1] dashes along +Import top edge, got {}", interior_xs.len());
+        interior_xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in interior_xs.windows(2) {
+            assert!((pair[1] - pair[0] - 3.0).abs() < 0.05, "unexpected +Import dash stride: {pair:?}");
         }
     }
 }
