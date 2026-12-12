@@ -578,12 +578,13 @@ impl AudioWaveformSize {
         }
     }
 
-    /// Computes waveform band height inside the clip body below the `17px` title header.
+    /// Computes waveform band height inside the clip body below the `17px` title header
+    /// (`MainTimeLineSegmentVideo.qml` L1463: `16px` at `Default` 74px height + `30%` preset).
     #[must_use]
     pub fn waveform_height_px(self, clip_h: f32, header_h: f32) -> f32 {
         let body = (clip_h - header_h).max(8.0);
         match self {
-            Self::Pct30 => (body * 0.265).round().clamp(10.0, body),
+            Self::Pct30 => (body * 0.28).round().clamp(10.0, body),
             Self::Pct60 => (body * 0.60).round().clamp(14.0, body),
             Self::Pct100 => body,
         }
@@ -1334,7 +1335,7 @@ mod tests {
         assert_eq!(TrackHeightMode::Short.clip_height_px(), 50.0);
         assert_eq!(TrackHeightMode::Default.clip_height_px(), 74.0);
         assert_eq!(TrackHeightMode::Tall.clip_height_px(), 102.0);
-        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, 17.0), 15.0);
+        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, 17.0), 16.0);
         assert_eq!(AudioWaveformSize::Pct100.waveform_height_px(74.0, 17.0), 57.0);
         let rem_id = state.timeline_clips[0].id;
         let orig_dur = state.timeline_clips[0].duration_secs();
