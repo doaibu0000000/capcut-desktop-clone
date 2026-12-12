@@ -6899,9 +6899,11 @@ struct MainTrackLayout {
 
 /// CapCut 10.0 REA timeline track stack constants (`VECConstKeys` + `MainTimeLineVideoTrack.qml`
 /// + `MainTimeLineTrackBase.qml` + `MainTimeLineFollowSegments.qml`):
+/// - Empty main-track drop placeholder height: `48px` inside a `50px` lane (`1st` drag in CapCut).
 /// - Secondary/overlay video clip height: `50px` inside `52px` lane (`kSegmentVerticalGap = 1px`).
 /// - Vertical gap between adjacent track lanes (`kTrackGap`): `2px` (`4px` clip-to-clip visual gap).
 /// - Floating drag ghost height (`MainTimeLineFollowSegments.qml`): `50px`.
+const TIMELINE_EMPTY_MAIN_CLIP_H: f32 = 48.0;
 const TIMELINE_OVERLAY_CLIP_H: f32 = 50.0;
 const TIMELINE_SEGMENT_V_GAP: f32 = 1.0;
 const TIMELINE_TRACK_GAP: f32 = 2.0;
@@ -7664,7 +7666,12 @@ fn show_main_track_content(
 ) -> (bool, Option<(Pos2, &'static str)>) {
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     let now = ui.input(|i| i.time);
-    let clip_h = state.main_track.height_mode.clip_height_px();
+    let has_clips = !state.timeline_clips.is_empty();
+    let clip_h = if has_clips {
+        state.main_track.height_mode.clip_height_px()
+    } else {
+        TIMELINE_EMPTY_MAIN_CLIP_H
+    };
     let overlay_count = state.overlay_track_count();
     let stack = compute_timeline_track_stack(
         panel_rect,
@@ -7674,7 +7681,6 @@ fn show_main_track_content(
         ui_state.timeline_scroll_x,
     );
     let layout = stack.main;
-    let has_clips = !state.timeline_clips.is_empty();
     let canvas_clip = Rect::from_min_max(
         Pos2::new(canvas.header_divider.max.x, canvas.header_divider.min.y),
         Pos2::new(panel_rect.max.x - 6.0, canvas.scrollbar_rect.min.y - 2.0),
@@ -7686,10 +7692,11 @@ fn show_main_track_content(
     let blank_resp = ui.interact(canvas_clip, egui::Id::NULL.with("ed_tl_canvas_blank"), Sense::click());
 
     // Track lane surfaces (`MainTimeLineTrackBase.qml` L20–48):
-    // - Main track (`#292929` lane across canvas, `#2A2A2A` left header band)
+    // - Main track (`#292929` lane across canvas, `#2A2A2A` left header band — `50px` while empty/1st drag,
+    //   `clip_h + 2px` = `76px` once populated)
     // - Overlay video tracks (`#292929` normal, `#2F2F2F` + `1px #333333` top/bottom border when highlighted).
     let selected_track = state.selected_timeline_clip().map(|c| c.track_index);
-    if has_clips {
+    if has_clips || drag_media.is_some() {
         let main_canvas_lane = Rect::from_min_max(
             Pos2::new(canvas_clip.min.x, layout.lane.min.y),
             Pos2::new(canvas_clip.max.x, layout.lane.max.y),
@@ -8278,9 +8285,7 @@ fn show_main_track_content(
             ui_state.pending_timeline_drop = Some(target);
 
             let ghost_x = match target {
-                TimelineDragTarget::ExistingTrack { track_index: 0, .. } if has_clips => {
-                    (p.x - 2.0).round()
-                }
+                TimelineDragTarget::ExistingTrack { track_index: 0, .. } => (p.x - 2.0).round(),
                 _ => (origin_x + (target.start_secs() as f32) * px_per_sec).round(),
             };
             let mut ghost_y = (p.y - TIMELINE_DRAG_GHOST_H * 0.5)
@@ -12053,7 +12058,29 @@ mod tests {
         let origin_x = canvas.playhead_min_x;
         let pps = 10.0_f32;
 
-        // 1. Main track drag: full `74px` gray placeholder aligned top-to-bottom with clip 1 (`2px` seam).
+        // 0. Empty timeline (1st drag): `50px` main lane (`48px` gray placeholder at `00:00`).
+        let empty_st = EditorWorkspaceState::new_project("empty", "C:/Drafts");
+        let stack_empty = compute_timeline_track_stack(panel, &canvas, TIMELINE_EMPTY_MAIN_CLIP_H, 0, 0.0);
+        assert_eq!(stack_empty.main.lane.height(), 50.0);
+        assert_eq!(stack_empty.main_clip_h, 48.0);
+        match compute_timeline_drag_target(
+            Pos2::new(origin_x + 40.0, stack_empty.main.lane.min.y - 30.0),
+            origin_x,
+            pps,
+            20.2,
+            &stack_empty,
+            &empty_st,
+        ) {
+            TimelineDragTarget::ExistingTrack { track_index, start_secs, placeholder_rect, .. } => {
+                assert_eq!(track_index, 0);
+                assert!((start_secs - 0.0).abs() < 1e-6);
+                assert_eq!(placeholder_rect.height(), 48.0);
+                assert_eq!(placeholder_rect.min.x, origin_x.round());
+            }
+            other => panic!("expected empty main-track 48px placeholder, got {other:?}"),
+        }
+
+        // 1. Populated main track (2nd drag): full `74px` gray placeholder aligned top-to-bottom with clip 1 (`2px` seam).
         let stack0 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 0, 0.0);
         assert_eq!(stack0.main.lane.height(), 76.0);
         assert_eq!(stack0.main_clip_h, 74.0);
