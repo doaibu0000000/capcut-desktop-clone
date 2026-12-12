@@ -838,7 +838,10 @@ impl eframe::App for AlurStudioApp {
                     });
 
                 // Keyboard shortcuts matching `MainWindow.qml` (`Ctrl+W` -> Back to home, `Ctrl+N` -> New project).
-                if !self.editor_ui.editing_title && !self.editor_ui.modify_dialog_open {
+                if !self.editor_ui.editing_title
+                    && !self.editor_ui.modify_dialog_open
+                    && !self.editor_ui.shortcuts_dialog_open
+                {
                     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) {
                         cmd = Some(editor::EditorCommand::BackToHome);
                     } else if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {

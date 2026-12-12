@@ -69,6 +69,9 @@ pub struct EditorUiState {
     pub player_menu_open: bool,
     pub modify_dialog_open: bool,
     pub modify_draft: Option<ModifyDialogDraft>,
+    pub shortcuts_dialog_open: bool,
+    pub shortcuts_state: crate::shortcuts_dialog::ShortcutsState,
+    pub shortcuts_draft: Option<crate::shortcuts_dialog::ShortcutsDialogDraft>,
     pub editing_title: bool,
     pub title_draft: String,
     pub media_tab_scroll_x: f32,
@@ -628,7 +631,7 @@ pub fn show_editor_workspace(
 
     // Reset per-frame CapCut REA deselection tracking before rendering titlebar/popups/panels.
     ui_state.media_click_deselect_requested = false;
-    ui_state.media_click_over_popup = ui_state.modify_dialog_open;
+    ui_state.media_click_over_popup = ui_state.modify_dialog_open || ui_state.shortcuts_dialog_open;
 
     let mut command: Option<EditorCommand> = None;
 
@@ -761,9 +764,20 @@ pub fn show_editor_workspace(
         }
     }
 
-    // 5. Optional Modify Project Settings modal dialog.
+    // 5. Optional Modify Project Settings & Shortcuts modal dialogs.
     if ui_state.modify_dialog_open {
         show_modify_dialog(ui, full, state, ui_state, editor_icons, cleartype_text);
+    }
+    if ui_state.shortcuts_dialog_open {
+        let sc_now = ui.input(|i| i.time);
+        crate::shortcuts_dialog::show_shortcuts_dialog(
+            ui,
+            full,
+            ui_state,
+            editor_icons,
+            cleartype_text,
+            sc_now,
+        );
     }
 
     // CapCut 9.9 REA deselection rules (`VECreator.dll` `ResourceGlobalSelect::unselectResources`
@@ -975,7 +989,10 @@ fn poll_media_imports_and_playback(
     }
 
     // Spacebar Play/Pause + Timeline edit shortcuts when not editing a text field (CapCut Player/Timeline).
-    if !ui.ctx().egui_wants_keyboard_input() {
+    if !ui_state.modify_dialog_open
+        && !ui_state.shortcuts_dialog_open
+        && !ui.ctx().egui_wants_keyboard_input()
+    {
         let (space, del, undo, redo, split) = ui.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             (
@@ -1939,7 +1956,8 @@ fn show_title_bar(
         sc_resp.clone().on_hover_text("Shortcuts");
     }
     if sc_resp.clicked() {
-        ui_state.show_toast("Shortcuts: Ctrl+N New · Ctrl+W Home · Ctrl+B Split", now);
+        ui_state.shortcuts_draft = None;
+        ui_state.shortcuts_dialog_open = true;
     }
 
     // 7. Layout switcher icon + dropdown chevron (`LayoutItem` in `MainWindowStyleTitleBar.qml` L1732, L1787, L1822):
@@ -2286,6 +2304,10 @@ fn show_main_menu_popup(
                                     state.layout_mode = EditorLayoutMode::Vertical;
                                 }
                                 (3, "Project settings") => ui_state.modify_dialog_open = true,
+                                (4, "Shortcuts") => {
+                                    ui_state.shortcuts_draft = None;
+                                    ui_state.shortcuts_dialog_open = true;
+                                }
                                 _ => {}
                             }
                             close = true;
@@ -2386,7 +2408,7 @@ fn show_main_menu_popup(
 /// Paints CapCut 9.9's `LVMenu.qml` popup chrome: smooth GPU Gaussian `DropShadow`
 /// (`verticalOffset: 30, radius: 50, Alpha50B`), `#303030` surface, crisp dark `#181818`
 /// outer border (`Line_Level0`), and whisper-subtle inner `Line_Level3` rim.
-fn paint_lv_menu_surface(painter: &egui::Painter, rect: Rect, radius: u8) {
+pub(crate) fn paint_lv_menu_surface(painter: &egui::Painter, rect: Rect, radius: u8) {
     let corner = CornerRadius::same(radius);
     let shadow = egui::Shadow {
         offset: [0, 6],
@@ -5528,7 +5550,11 @@ fn show_timeline_panel(
 
     // Keyboard shortcuts for the Timeline select-mode `IconComboBox` (`A`, `B`, `[`, `]`)
     // when no text input has keyboard focus.
-    if !ui_state.editing_title && !ui_state.modify_dialog_open && !ui.ctx().egui_wants_keyboard_input() {
+    if !ui_state.editing_title
+        && !ui_state.modify_dialog_open
+        && !ui_state.shortcuts_dialog_open
+        && !ui.ctx().egui_wants_keyboard_input()
+    {
         ui.input(|i| {
             if !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
                 if i.key_pressed(egui::Key::A) {
@@ -5946,7 +5972,11 @@ fn show_timeline_panel(
     }
 
     // Keyboard zoom shortcuts (`Ctrl++`/`Ctrl+=`, `Ctrl+-`, `Shift+Z`) when not editing a text input.
-    if !ui.ctx().egui_wants_keyboard_input() && !state.timeline_clips.is_empty() {
+    if !ui_state.modify_dialog_open
+        && !ui_state.shortcuts_dialog_open
+        && !ui.ctx().egui_wants_keyboard_input()
+        && !state.timeline_clips.is_empty()
+    {
         let (kb_zoom_in, kb_zoom_out, kb_zoom_fit) = ui.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let no_alt = !i.modifiers.alt;
@@ -6533,7 +6563,7 @@ fn paint_rich_feature_tooltip(
         });
 }
 
-fn paint_instant_lv_tooltip(
+pub(crate) fn paint_instant_lv_tooltip(
     ui: &egui::Ui,
     anchor: Pos2,
     bounds: Rect,

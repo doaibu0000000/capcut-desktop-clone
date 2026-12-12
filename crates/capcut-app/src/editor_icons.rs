@@ -29,6 +29,16 @@ pub struct EditorIconTextures {
     pub layout_arrow_up: TextureHandle,
     pub menu_check_cyan: TextureHandle,
     pub shortcut_keyboard: TextureHandle,
+    pub shortcut_clear: TextureHandle,
+    pub shortcut_left_mouse: TextureHandle,
+    pub shortcut_left: TextureHandle,
+    pub shortcut_right: TextureHandle,
+    pub shortcut_up: TextureHandle,
+    pub shortcut_down: TextureHandle,
+    pub shortcut_plus: TextureHandle,
+    pub shortcut_minus: TextureHandle,
+    pub shortcut_wave: TextureHandle,
+    pub shortcut_alert: TextureHandle,
     pub pro_diamond: TextureHandle,
     pub credits_star: TextureHandle,
     pub share: TextureHandle,
@@ -200,6 +210,16 @@ impl EditorIconTextures {
             layout_arrow_up: upload("ed_layout_arrow_up", 14.0, 8.0, 12, 7, OPS_LAYOUT_ARROW_UP),
             menu_check_cyan: upload("ed_menu_check_cyan", 28.0, 28.0, 28, 28, OPS_MENU_CHECK_CYAN),
             shortcut_keyboard: upload("ed_shortcut_keyboard", 20.0, 20.0, 22, 22, OPS_SHORTCUT_KEYBOARD),
+            shortcut_clear: upload("ed_shortcut_clear", 18.0, 18.0, 18, 18, OPS_SHORTCUT_CLEAR),
+            shortcut_left_mouse: upload("ed_shortcut_left_mouse", 24.0, 24.0, 24, 24, OPS_SHORTCUT_LEFT_MOUSE),
+            shortcut_left: upload("ed_shortcut_left", 28.0, 28.0, 28, 28, OPS_SHORTCUT_LEFT),
+            shortcut_right: upload("ed_shortcut_right", 28.0, 28.0, 28, 28, OPS_SHORTCUT_RIGHT),
+            shortcut_up: upload("ed_shortcut_up", 28.0, 28.0, 28, 28, OPS_SHORTCUT_UP),
+            shortcut_down: upload("ed_shortcut_down", 28.0, 28.0, 28, 28, OPS_SHORTCUT_DOWN),
+            shortcut_plus: upload("ed_shortcut_plus", 28.0, 28.0, 28, 28, OPS_SHORTCUT_PLUS),
+            shortcut_minus: upload("ed_shortcut_minus", 28.0, 28.0, 28, 28, OPS_SHORTCUT_MINUS),
+            shortcut_wave: upload("ed_shortcut_wave", 28.0, 28.0, 28, 28, OPS_SHORTCUT_WAVE),
+            shortcut_alert: upload("ed_shortcut_alert", 12.0, 12.0, 12, 12, OPS_SHORTCUT_ALERT),
             pro_diamond: upload("ed_pro_diamond", 34.0, 14.0, 34, 14, OPS_PRO_DIAMOND),
             credits_star: upload("ed_credits_star", 8.0, 8.0, 10, 10, OPS_CREDITS_STAR),
             share: upload("ed_share", 20.0, 20.0, 20, 20, OPS_SHARE),
@@ -1593,6 +1613,57 @@ const OPS_PROJ_ENHANCE_QUALITY: &[DrawOp] = &[
     DrawOp::FillNonZero { path: "M10.099 6.982C10.536 6.982 10.889 7.337 10.889 7.773L10.889 16.226L10.886 16.306C10.845 16.71 10.505 17.018 10.099 17.018C9.693 17.018 9.353 16.71 9.312 16.306L9.308 16.226L9.308 12.79L6.57 12.79L6.57 16.226L6.566 16.306C6.523 16.708 6.184 17.013 5.78 17.013C5.375 17.013 5.036 16.708 4.993 16.306L4.988 16.226L4.988 7.773C4.988 7.336 5.342 6.982 5.779 6.982C6.216 6.982 6.57 7.336 6.57 7.773L6.57 11.209L9.308 11.209L9.308 7.773C9.308 7.337 9.662 6.983 10.098 6.983ZM14.227 6.982C16.998 6.982 19.244 9.228 19.244 11.998C19.245 14.769 16.999 17.016 14.228 17.016L13.415 17.016C12.979 17.016 12.625 16.662 12.624 16.226L12.624 7.773C12.625 7.337 12.978 6.984 13.414 6.983L14.227 6.983ZM14.207 15.435L14.228 15.435C16.093 15.39 17.581 13.865 17.581 12C17.581 10.135 16.093 8.61 14.228 8.565L14.206 8.565L14.206 15.435Z", color: rgba(0xFF, 0xFF, 0xFF, 0xBF) },
 ];
 
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Clear.svg` (`18×18`, tintable white)
+const OPS_SHORTCUT_CLEAR: &[DrawOp] = &[
+    DrawOp::Stroke { path: "M5.68359 5.68359L12.3165 12.3165", width: 1.4, color: Color32::WHITE },
+    DrawOp::Stroke { path: "M12.3165 5.68359L5.68359 12.3165", width: 1.4, color: Color32::WHITE },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/left_mouse_button.svg` (`24×24`, `#FAFAFA`)
+const OPS_SHORTCUT_LEFT_MOUSE: &[DrawOp] = &[
+    DrawOp::Stroke { path: "M7.35986 6.00879L16.6399 11.9888L13.5599 13.7588L15.4499 17.0288L12.8599 18.5288L10.9699 15.2588L8.08986 16.9188L7.35986 6.00879Z", width: 1.3, color: Color32::from_rgb(0xFA, 0xFA, 0xFA) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Left.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_LEFT: &[DrawOp] = &[
+    DrawOp::FillEvenOdd { path: "M5.38661 13.8897L10.7857 9.65553C10.8513 9.60406 10.9474 9.65082 10.9474 9.73422V13.397H21.69V14.697H10.9474V18.3599C10.9474 18.4433 10.8513 18.49 10.7857 18.4385L5.38661 14.2044C5.2845 14.1243 5.2845 13.9697 5.38661 13.8897Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Right.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_RIGHT: &[DrawOp] = &[
+    DrawOp::FillEvenOdd { path: "M22.6134 13.8897L17.2143 9.65553C17.1487 9.60406 17.0526 9.65082 17.0526 9.73422V13.397H6.31003V14.697H17.0526V18.3599C17.0526 18.4433 17.1487 18.49 17.2143 18.4385L22.6134 14.2044C22.7155 14.1243 22.7155 13.9697 22.6134 13.8897Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Up.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_UP: &[DrawOp] = &[
+    DrawOp::FillEvenOdd { path: "M13.6574 5.93364L17.8915 11.3327C17.943 11.3983 17.8962 11.4944 17.8128 11.4944L14.15 11.4944L14.15 22.237H12.85L12.85 11.4944H9.18719C9.10379 11.4944 9.05704 11.3983 9.1085 11.3327L13.3426 5.93364C13.4227 5.83153 13.5773 5.83153 13.6574 5.93364Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Down.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_DOWN: &[DrawOp] = &[
+    DrawOp::FillEvenOdd { path: "M13.6574 22.1604L17.8915 16.7614C17.943 16.6957 17.8962 16.5996 17.8128 16.5996H14.15L14.15 5.85706L12.85 5.85706L12.85 16.5996H9.18719C9.10379 16.5996 9.05704 16.6957 9.1085 16.7614L13.3426 22.1604C13.4227 22.2625 13.5773 22.2625 13.6574 22.1604Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Plus.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_PLUS: &[DrawOp] = &[
+    DrawOp::FillNonZero { path: "M9.25 13.59C9.42 13.42 9.62 13.34 9.86 13.34H13.35V9.86C13.35 9.62 13.43 9.42 13.6 9.25C13.76 9.08 13.96 9 14.21 9C14.45 9 14.65 9.08 14.82 9.25C14.99 9.42 15.07 9.62 15.07 9.86V13.34H18.55C18.79 13.34 18.99 13.42 19.16 13.59C19.33 13.76 19.41 13.96 19.41 14.2C19.41 14.44 19.32 14.64 19.16 14.81C19 14.98 18.78 15.07 18.54 15.07H15.07V18.55C15.07 18.79 14.99 18.99 14.82 19.16C14.65 19.33 14.45 19.41 14.21 19.41C13.97 19.41 13.77 19.33 13.6 19.16C13.43 18.98 13.35 18.78 13.35 18.55V15.07H9.86C9.62 15.07 9.42 14.99 9.25 14.82C9.08 14.64 9 14.44 9 14.2C9 13.96 9.08 13.76 9.25 13.59Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Minus.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_MINUS: &[DrawOp] = &[
+    DrawOp::FillNonZero { path: "M9.44 14.61C9.31 14.53 9.2 14.42 9.12 14.29C9.04 14.16 9 14.02 9 13.86C9 13.71 9.04 13.56 9.12 13.43C9.2 13.3 9.31 13.19 9.44 13.12C9.56 13.04 9.7 13 9.85 13H18.54C18.69 13 18.83 13.04 18.96 13.12C19.09 13.2 19.19 13.3 19.27 13.43C19.35 13.56 19.39 13.71 19.39 13.86C19.39 14.02 19.35 14.16 19.27 14.29C19.19 14.42 19.09 14.52 18.96 14.6C18.83 14.69 18.69 14.73 18.53 14.73H9.85C9.7 14.73 9.56 14.69 9.44 14.61Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Wave.svg` (`28×28`, `#E5E5E5`)
+const OPS_SHORTCUT_WAVE: &[DrawOp] = &[
+    DrawOp::FillNonZero { path: "M17.9975 13.2142C18.0253 13.9358 17.8182 14.6455 17.4111 15.2233C17.2336 15.4704 17.0038 15.6695 16.7404 15.8044C16.477 15.9393 16.1874 16.0061 15.8952 15.9996C15.6004 16.0021 15.3083 15.9399 15.0371 15.8169C14.695 15.6309 14.3853 15.3837 14.1217 15.0863C13.8711 14.7861 13.5244 14.5962 13.1492 14.5536C13.0333 14.5547 12.9193 14.5857 12.8172 14.644C12.715 14.7023 12.6277 14.7863 12.5628 14.8885C12.4007 15.1439 12.3205 15.4481 12.334 15.756H11.0039C10.9691 15.0382 11.1659 14.3293 11.5617 13.7469C11.7423 13.5054 11.9734 13.3121 12.2366 13.1826C12.4998 13.0531 12.7879 12.9909 13.0777 13.0011C13.3882 12.9944 13.6961 13.062 13.9787 13.1989C14.3154 13.3879 14.6239 13.629 14.894 13.9143C15.1311 14.2059 15.4634 14.3909 15.8236 14.4318C15.943 14.4303 16.0603 14.3975 16.165 14.3365C16.2697 14.2755 16.3588 14.188 16.4243 14.0818C16.5862 13.8255 16.6709 13.5229 16.6674 13.2142H17.9975Z", color: Color32::from_rgb(0xE5, 0xE5, 0xE5) },
+];
+
+// CapCut 10.0 REA SVG: `GeneralBiz/help_dialog/Shortcut/Resources/Alert.svg` (`12×12`, `#D4A500`)
+const OPS_SHORTCUT_ALERT: &[DrawOp] = &[
+    DrawOp::FillNonZero { path: "M6 12C9.29188 12 12 9.29052 12 5.99699C12 2.70346 9.29188 0 6 0C2.70812 0 0 2.70346 0 5.99699C0 9.29052 2.70812 12 6 12ZM6 6.858C5.60883 6.858 5.38014 6.64124 5.36209 6.24385L5.27182 3.75113C5.24774 3.32965 5.54865 3.04666 5.99398 3.04666C6.43932 3.04666 6.74624 3.33567 6.72217 3.75715L6.6319 6.23783C6.61384 6.64124 6.38516 6.858 6 6.858ZM6 8.90517C5.55466 8.90517 5.20562 8.62218 5.20562 8.19468C5.20562 7.76718 5.55466 7.47817 6 7.47817C6.45135 7.47817 6.78836 7.76718 6.78836 8.19468C6.78836 8.62218 6.44534 8.90517 6 8.90517Z", color: Color32::from_rgb(0xD4, 0xA5, 0x00) },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1609,6 +1680,16 @@ mod tests {
             ("layout_arrow_up", 14.0, 8.0, 12, 7, OPS_LAYOUT_ARROW_UP),
             ("menu_check_cyan", 28.0, 28.0, 28, 28, OPS_MENU_CHECK_CYAN),
             ("shortcut_keyboard", 20.0, 20.0, 22, 22, OPS_SHORTCUT_KEYBOARD),
+            ("shortcut_clear", 18.0, 18.0, 18, 18, OPS_SHORTCUT_CLEAR),
+            ("shortcut_left_mouse", 24.0, 24.0, 24, 24, OPS_SHORTCUT_LEFT_MOUSE),
+            ("shortcut_left", 28.0, 28.0, 28, 28, OPS_SHORTCUT_LEFT),
+            ("shortcut_right", 28.0, 28.0, 28, 28, OPS_SHORTCUT_RIGHT),
+            ("shortcut_up", 28.0, 28.0, 28, 28, OPS_SHORTCUT_UP),
+            ("shortcut_down", 28.0, 28.0, 28, 28, OPS_SHORTCUT_DOWN),
+            ("shortcut_plus", 28.0, 28.0, 28, 28, OPS_SHORTCUT_PLUS),
+            ("shortcut_minus", 28.0, 28.0, 28, 28, OPS_SHORTCUT_MINUS),
+            ("shortcut_wave", 28.0, 28.0, 28, 28, OPS_SHORTCUT_WAVE),
+            ("shortcut_alert", 12.0, 12.0, 12, 12, OPS_SHORTCUT_ALERT),
             ("pro_diamond", 34.0, 14.0, 34, 14, OPS_PRO_DIAMOND),
             ("credits_star", 8.0, 8.0, 10, 10, OPS_CREDITS_STAR),
             ("share", 20.0, 20.0, 20, 20, OPS_SHARE),
