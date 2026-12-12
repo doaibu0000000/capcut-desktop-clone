@@ -58,6 +58,7 @@ pub struct EditorIconTextures {
     pub tab_scroll_right: TextureHandle,
     pub tab_scroll_left: TextureHandle,
     pub import_plus: TextureHandle,
+    pub media_bar_import_plus: TextureHandle,
     pub import_from_device: TextureHandle,
     pub import_from_library: TextureHandle,
     pub favorites_empty_box: TextureHandle,
@@ -67,9 +68,16 @@ pub struct EditorIconTextures {
     pub brand_settings: TextureHandle,
     pub filter_funnel_bars: TextureHandle,
     pub media_bar_search: TextureHandle,
+    pub media_bar_search_btn: TextureHandle,
     pub media_bar_grid: TextureHandle,
     pub media_bar_list: TextureHandle,
     pub media_bar_sort: TextureHandle,
+    pub media_bar_filter: TextureHandle,
+    pub media_bar_filter_active: TextureHandle,
+    pub media_bar_compose_down: TextureHandle,
+    pub media_bar_compose_up: TextureHandle,
+    pub media_bar_compose_down_cyan: TextureHandle,
+    pub media_bar_compose_up_cyan: TextureHandle,
     pub media_handle_left: TextureHandle,
     pub media_handle_right: TextureHandle,
     pub media_card_add: TextureHandle,
@@ -77,6 +85,7 @@ pub struct EditorIconTextures {
     pub ai_generate: TextureHandle,
     pub ai_avatars: TextureHandle,
     pub record: TextureHandle,
+    pub media_bar_record: TextureHandle,
     pub help_tip: TextureHandle,
     pub tl_add: TextureHandle,
     pub tl_select: TextureHandle,
@@ -220,6 +229,7 @@ impl EditorIconTextures {
             tab_scroll_right: upload("ed_tab_scroll_right", 24.0, 24.0, 24, 24, OPS_TAB_SCROLL_RIGHT),
             tab_scroll_left: upload("ed_tab_scroll_left", 24.0, 24.0, 24, 24, OPS_TAB_SCROLL_LEFT),
             import_plus: upload("ed_import_plus", 18.0, 18.0, 18, 18, OPS_IMPORT_PLUS),
+            media_bar_import_plus: upload("ed_media_bar_import_plus", 18.0, 18.0, 12, 12, OPS_IMPORT_PLUS),
             import_from_device: upload("ed_import_from_device", 16.0, 16.0, 16, 16, OPS_IMPORT_FROM_DEVICE),
             import_from_library: upload("ed_import_from_library", 16.0, 16.0, 16, 16, OPS_IMPORT_FROM_LIBRARY),
             favorites_empty_box: upload("ed_favorites_empty_box", 36.0, 30.0, 36, 30, OPS_FAVORITES_EMPTY_BOX),
@@ -229,9 +239,16 @@ impl EditorIconTextures {
             brand_settings: upload("ed_brand_settings", 16.0, 16.0, 16, 16, OPS_BRAND_SETTINGS),
             filter_funnel_bars: upload("ed_filter_funnel_bars", 16.0, 16.0, 16, 16, OPS_FILTER_FUNNEL_BARS),
             media_bar_search: upload("ed_media_bar_search", 16.0, 16.0, 16, 16, OPS_MEDIA_BAR_SEARCH),
+            media_bar_search_btn: upload("ed_media_bar_search_btn", 25.0, 25.0, 24, 24, OPS_MEDIA_BAR_SEARCH_BTN),
             media_bar_grid: upload("ed_media_bar_grid", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_GRID),
             media_bar_list: upload("ed_media_bar_list", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_LIST),
             media_bar_sort: upload("ed_media_bar_sort", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_SORT),
+            media_bar_filter: upload("ed_media_bar_filter", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_FILTER),
+            media_bar_filter_active: upload("ed_media_bar_filter_active", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_FILTER_ACTIVE),
+            media_bar_compose_down: upload("ed_media_bar_compose_down", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_DOWN),
+            media_bar_compose_up: upload("ed_media_bar_compose_up", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_UP),
+            media_bar_compose_down_cyan: upload("ed_media_bar_compose_down_cyan", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_DOWN_CYAN),
+            media_bar_compose_up_cyan: upload("ed_media_bar_compose_up_cyan", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_UP_CYAN),
             media_handle_left: upload("ed_media_handle_left", 3.0, 18.0, 3, 18, OPS_MEDIA_HANDLE_LEFT),
             media_handle_right: upload("ed_media_handle_right", 3.0, 18.0, 3, 18, OPS_MEDIA_HANDLE_RIGHT),
             media_card_add: upload("ed_media_card_add", 18.0, 18.0, 18, 18, OPS_MEDIA_CARD_ADD),
@@ -239,6 +256,7 @@ impl EditorIconTextures {
             ai_generate: upload("ed_ai_generate", 16.0, 16.0, 18, 18, OPS_AI_GENERATE),
             ai_avatars: upload("ed_ai_avatars", 16.0, 16.0, 18, 18, OPS_AI_AVATARS),
             record: upload("ed_record", 14.0, 14.0, 18, 18, OPS_RECORD),
+            media_bar_record: upload("ed_media_bar_record", 14.0, 14.0, 14, 14, OPS_RECORD),
             help_tip: upload("ed_help_tip", 10.0, 10.0, 10, 10, OPS_HELP_TIP),
             tl_add: upload("ed_tl_add", 24.0, 24.0, 24, 24, OPS_TL_ADD),
             tl_select: upload("ed_tl_select", 24.0, 24.0, 24, 24, OPS_TL_SELECT),
@@ -1050,6 +1068,76 @@ const OPS_MEDIA_BAR_SORT: &[DrawOp] = &[
     },
 ];
 
+// Exact CapCut 10.0 REA SVG: `HomeScene/resources/searchBtn.svg` (`25×25`, `#D4D4D4`).
+const OPS_MEDIA_BAR_SEARCH_BTN: &[DrawOp] = &[
+    DrawOp::Stroke {
+        path: "M16.0381 12.291C16.0381 14.7763 14.0234 16.791 11.5381 16.791C9.0528 16.791 7.0381 14.7763 7.0381 12.291C7.0381 9.8057 9.0528 7.791 11.5381 7.791C14.0234 7.791 16.0381 9.8057 16.0381 12.291Z",
+        width: 1.35,
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+    DrawOp::Stroke {
+        path: "M15.0381 15.791L17.018 17.7709",
+        width: 1.35,
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+];
+
+// Exact CapCut 10.0 REA SVG: `MaterialPanel/resource/Base/filter_left.svg` (`20×20`, `#D4D4D4`).
+const OPS_MEDIA_BAR_FILTER: &[DrawOp] = &[
+    DrawOp::FillEvenOdd {
+        path: "M11.3346 5.348C11.3834 5.282 11.3363 5.18848 11.2542 5.18848L3.19851 5.18848C3.11638 5.18848 3.06927 5.282 3.11816 5.348L6.17234 9.47141C6.23613 9.55752 6.27056 9.66185 6.27056 9.76901L6.27056 13.5609C6.27056 13.9704 6.52021 14.3385 6.90067 14.4899L7.90818 14.8911C8.03951 14.9433 8.18216 14.8466 8.18216 14.7052L8.18216 9.76901C8.18216 9.66185 8.21659 9.55752 8.28038 9.47141L11.3346 5.348Z",
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+    DrawOp::Stroke {
+        path: "M16.4531 8.22119L11.4531 8.22119 M14.9531 10.9999L11.4531 10.981 M13.9531 13.7407L11.4531 13.7407",
+        width: 1.25,
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+];
+
+// Exact CapCut 10.0 REA SVG: `MaterialPanel/resource/Base/filter_color_left.svg` (`20×20`, `#00C1CD`).
+const OPS_MEDIA_BAR_FILTER_ACTIVE: &[DrawOp] = &[
+    DrawOp::FillEvenOdd {
+        path: "M11.3346 5.348C11.3834 5.282 11.3363 5.18848 11.2542 5.18848L3.19851 5.18848C3.11638 5.18848 3.06927 5.282 3.11816 5.348L6.17234 9.47141C6.23613 9.55752 6.27056 9.66185 6.27056 9.76901L6.27056 13.5609C6.27056 13.9704 6.52021 14.3385 6.90067 14.4899L7.90818 14.8911C8.03951 14.9433 8.18216 14.8466 8.18216 14.7052L8.18216 9.76901C8.18216 9.66185 8.21659 9.55752 8.28038 9.47141L11.3346 5.348Z",
+        color: Color32::from_rgb(0x00, 0xC1, 0xCD),
+    },
+    DrawOp::Stroke {
+        path: "M16.4526 8.2207L11.4526 8.2207 M14.9526 10.9805L11.4526 10.9805 M13.9526 13.7402L11.4526 13.7402",
+        width: 1.25,
+        color: Color32::from_rgb(0x00, 0xC1, 0xCD),
+    },
+];
+
+// Exact CapCut 10.0 REA SVGs: `compose_right_down.svg` / `compose_right_up.svg` (`8×16`).
+const OPS_MEDIA_BAR_COMPOSE_DOWN: &[DrawOp] = &[
+    DrawOp::Stroke {
+        path: "M2 7L4 9L6 7",
+        width: 1.25,
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+];
+const OPS_MEDIA_BAR_COMPOSE_UP: &[DrawOp] = &[
+    DrawOp::Stroke {
+        path: "M2 9L4 7L6 9",
+        width: 1.25,
+        color: Color32::from_rgb(0xD4, 0xD4, 0xD4),
+    },
+];
+const OPS_MEDIA_BAR_COMPOSE_DOWN_CYAN: &[DrawOp] = &[
+    DrawOp::Stroke {
+        path: "M2 7L4 9L6 7",
+        width: 1.25,
+        color: Color32::from_rgb(0x00, 0xC1, 0xCD),
+    },
+];
+const OPS_MEDIA_BAR_COMPOSE_UP_CYAN: &[DrawOp] = &[
+    DrawOp::Stroke {
+        path: "M2 9L4 7L6 9",
+        width: 1.25,
+        color: Color32::from_rgb(0x00, 0xC1, 0xCD),
+    },
+];
+
 const OPS_AI_CLIPPER: &[DrawOp] = &[
     DrawOp::Stroke {
         path: "M5.8 5.2C5.8 6.305 4.905 7.2 3.8 7.2C2.695 7.2 1.8 6.305 1.8 5.2C1.8 4.095 2.695 3.2 3.8 3.2C4.905 3.2 5.8 4.095 5.8 5.2Z",
@@ -1550,6 +1638,7 @@ mod tests {
             ("tab_scroll_right", 24.0, 24.0, 24, 24, OPS_TAB_SCROLL_RIGHT),
             ("tab_scroll_left", 24.0, 24.0, 24, 24, OPS_TAB_SCROLL_LEFT),
             ("import_plus", 18.0, 18.0, 18, 18, OPS_IMPORT_PLUS),
+            ("media_bar_import_plus", 18.0, 18.0, 12, 12, OPS_IMPORT_PLUS),
             ("import_from_device", 16.0, 16.0, 16, 16, OPS_IMPORT_FROM_DEVICE),
             ("import_from_library", 16.0, 16.0, 16, 16, OPS_IMPORT_FROM_LIBRARY),
             ("favorites_empty_box", 36.0, 30.0, 36, 30, OPS_FAVORITES_EMPTY_BOX),
@@ -1561,6 +1650,7 @@ mod tests {
             ("ai_generate", 16.0, 16.0, 18, 18, OPS_AI_GENERATE),
             ("ai_avatars", 16.0, 16.0, 18, 18, OPS_AI_AVATARS),
             ("record", 14.0, 14.0, 18, 18, OPS_RECORD),
+            ("media_bar_record", 14.0, 14.0, 14, 14, OPS_RECORD),
             ("help_tip", 10.0, 10.0, 10, 10, OPS_HELP_TIP),
             ("tl_add", 24.0, 24.0, 24, 24, OPS_TL_ADD),
             ("tl_select", 24.0, 24.0, 24, 24, OPS_TL_SELECT),
@@ -1603,9 +1693,16 @@ mod tests {
             ("tl_placeholder_film", 32.0, 32.0, 32, 32, OPS_TL_PLACEHOLDER_FILM),
             ("tl_placeholder_film", 24.0, 24.0, 24, 24, OPS_TL_PLACEHOLDER_FILM),
             ("media_bar_search", 16.0, 16.0, 16, 16, OPS_MEDIA_BAR_SEARCH),
+            ("media_bar_search_btn", 25.0, 25.0, 24, 24, OPS_MEDIA_BAR_SEARCH_BTN),
             ("media_bar_grid", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_GRID),
             ("media_bar_list", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_LIST),
             ("media_bar_sort", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_SORT),
+            ("media_bar_filter", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_FILTER),
+            ("media_bar_filter_active", 20.0, 20.0, 20, 20, OPS_MEDIA_BAR_FILTER_ACTIVE),
+            ("media_bar_compose_down", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_DOWN),
+            ("media_bar_compose_up", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_UP),
+            ("media_bar_compose_down_cyan", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_DOWN_CYAN),
+            ("media_bar_compose_up_cyan", 8.0, 16.0, 8, 16, OPS_MEDIA_BAR_COMPOSE_UP_CYAN),
             ("media_handle_left", 3.0, 18.0, 3, 18, OPS_MEDIA_HANDLE_LEFT),
             ("media_handle_right", 3.0, 18.0, 3, 18, OPS_MEDIA_HANDLE_RIGHT),
             ("media_card_add", 18.0, 18.0, 18, 18, OPS_MEDIA_CARD_ADD),
