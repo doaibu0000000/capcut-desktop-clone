@@ -9,7 +9,7 @@ use capcut_core::APP_NAME;
 use capcut_core::editor::{
     AudioWaveformSize, EditorLayoutMetrics, EditorLayoutMode, EditorPalette, EditorWorkspaceState,
     ImportedMediaAsset, MediaAssetKind, MediaMainTab, MediaTreeChild, MediaTreeGroup,
-    ProjectInspectorTab, TimelineSelectTool, TrackHeightMode, VideoTransform,
+    ProjectInspectorTab, TimelineClip, TimelineSelectTool, TrackHeightMode, VideoTransform,
 };
 use capcut_core::header::WindowControlAction;
 use eframe::egui::{
@@ -142,6 +142,7 @@ pub struct EditorUiState {
     pub track_fold_menu_open: bool,
     pub track_fold_anchor: Pos2,
     pub timeline_scroll_x: f32,
+    pub timeline_scroll_y: f32,
     /// CapCut 9.9 `MainTimeLineCanvasModelImpl` `0xaa3` (inverted so `Default` enables follow):
     /// set `true` while the user manually scrolls during playback (`0x591`), cleared when the
     /// playhead re-enters the viewport (`0x1826a7461`) or playback stops/restarts (`0x1826a740d`).
@@ -150,6 +151,8 @@ pub struct EditorUiState {
     pub trimming_clip: Option<(u64, bool)>,
     /// Active Timeline clip whose horizontal audio volume line (`SegmentKeyFrameAudioLine`) is being dragged.
     pub dragging_volume_clip_id: Option<u64>,
+    /// Active intra-timeline clip body drag (horizontal slide + vertical track switch / overlay insert).
+    dragging_timeline_clip: Option<TimelineClipDragState>,
     /// Persistent CapCut `cursor.pressed` state while holding/dragging the Timeline playhead cap, stem, or ruler.
     pub playhead_scrubbing: bool,
     pub playhead_scrub_last_x: Option<f32>,
@@ -161,6 +164,18 @@ pub struct EditorUiState {
 pub struct MediaDragCandidate {
     pub media_id: u64,
     pub press_pos: Pos2,
+}
+
+/// Active intra-timeline clip drag state (horizontal slide + vertical track switch / overlay insert).
+#[derive(Debug, Clone, Copy)]
+struct TimelineClipDragState {
+    clip_id: u64,
+    grab_offset_x: f32,
+    press_pos: Pos2,
+    active: bool,
+    undo_pushed: bool,
+    pending_insert_track: Option<(usize, f32, f64)>,
+    snap_line_x: Option<f32>,
 }
 
 impl EditorUiState {
@@ -742,6 +757,7 @@ pub fn show_editor_workspace(
                     .copied()
                     .unwrap_or((0.0, 1.0));
                 let saved_hms = media_import::local_time_hms();
+                let prev_overlay_count = state.overlay_track_count();
                 let added = match drop_target {
                     Some(TimelineDragTarget::InsertOverlayTrack {
                         insert_track_index,
@@ -772,6 +788,15 @@ pub fn show_editor_workspace(
                     None => state.add_media_to_timeline(drag_id, in_r, out_r, saved_hms),
                 };
                 if added.is_some() {
+                    if matches!(
+                        drop_target,
+                        Some(TimelineDragTarget::InsertOverlayTrack {
+                            insert_track_index,
+                            ..
+                        }) if insert_track_index > prev_overlay_count
+                    ) {
+                        ui_state.timeline_scroll_y = 0.0;
+                    }
                     ui_state.reset_player_cache();
                     if let Some(asset) = state.media_by_id(drag_id) {
                         ui_state.ensure_asset_scrub_cache(asset, ui.ctx().clone());
@@ -6096,15 +6121,15 @@ fn show_timeline_panel(
     }
     let mut px_per_sec = timeline_px_per_sec(state.timeline.zoom_level);
 
-    // `Ctrl + MouseWheel` / trackpad pinch zoom & horizontal wheel scroll (`MainTimeLine.qml` L1045-1086):
-    // CapCut calls `adjustAccuracyByWheel(delta > 0)` without mouse coordinates, always anchoring zoom
-    // to the playhead (`MainTimeLineCanvasModelImpl::setPixelSize` `0x182706eb9–0x182706f81`).
+    // `Ctrl + MouseWheel` / trackpad pinch zoom, `Alt`/`Shift`/horizontal wheel horizontal scroll,
+    // and plain vertical mouse wheel vertical track scroll (`MainTimeLine.qml` L1045-1106).
     let mut manual_hscroll = false;
     if !state.timeline_clips.is_empty() {
         if tl_pointer.is_some_and(|p| canvas_area.contains(p)) {
-            let (ctrl_held, shift_held, scroll, zoom_delta) = ui.input(|i| {
+            let (ctrl_held, alt_held, shift_held, scroll, zoom_delta) = ui.input(|i| {
                 (
                     i.modifiers.ctrl || i.modifiers.command,
+                    i.modifiers.alt,
                     i.modifiers.shift,
                     i.smooth_scroll_delta,
                     i.zoom_delta(),
@@ -6129,14 +6154,19 @@ fn show_timeline_panel(
                     viewport_w,
                     time_left_margin,
                 );
-            } else if scroll.x.abs() > 0.1 || (shift_held && scroll.y.abs() > 0.1) {
+            } else if scroll.x.abs() > 0.1 || ((alt_held || shift_held) && scroll.y.abs() > 0.1) {
                 let dx = if scroll.x.abs() > 0.1 { scroll.x } else { scroll.y };
                 ui_state.timeline_scroll_x -= dx;
                 manual_hscroll = true;
+            } else if scroll.y.abs() > 0.1 {
+                ui_state.timeline_scroll_y =
+                    (ui_state.timeline_scroll_y - scroll.y * 0.65).max(0.0);
             }
         }
     } else {
         ui_state.timeline_scroll_x = 0.0;
+        ui_state.timeline_scroll_y = 0.0;
+        ui_state.dragging_timeline_clip = None;
         ui_state.timeline_follow_suppressed = false;
         ui_state.track_more_menu_open = false;
         ui_state.track_fold_menu_open = false;
@@ -6327,6 +6357,7 @@ fn show_timeline_panel(
         || fold_hovered
         || ui_state.trimming_clip.is_some()
         || ui_state.dragging_volume_clip_id.is_some()
+        || ui_state.dragging_timeline_clip.is_some()
         || dragging_media.is_some();
 
     let was_scrubbing = ui_state.playhead_scrubbing;
@@ -6898,16 +6929,22 @@ struct MainTrackLayout {
 }
 
 /// CapCut 10.0 REA timeline track stack constants (`VECConstKeys` + `MainTimeLineVideoTrack.qml`
-/// + `MainTimeLineTrackBase.qml` + `MainTimeLineFollowSegments.qml`):
+/// + `MainTimeLineTrackBase.qml` + `MainTimeLineFollowSegments.qml` + `MainTimeLine.qml:1172-1193`):
 /// - Empty main-track drop placeholder height: `48px` inside a `50px` lane (`1st` drag in CapCut).
 /// - Secondary/overlay video clip height: `50px` inside `52px` lane (`kSegmentVerticalGap = 1px`).
 /// - Vertical gap between adjacent track lanes (`kTrackGap`): `2px` (`4px` clip-to-clip visual gap).
 /// - Floating drag ghost height (`MainTimeLineFollowSegments.qml`): `50px`.
+/// - Upper reserved empty drop band above topmost overlay track: `47px` (pixel-verified `427 -> 474`).
+/// - Lower scroll padding below Main Track at bottom scroll: `52px` (pixel-verified `581..632`).
+/// - `bottomAdsorbRect` top apron above pinned Main Track: `8px` (`1px #000000` + `7px #2F2F2F`).
 const TIMELINE_EMPTY_MAIN_CLIP_H: f32 = 48.0;
 const TIMELINE_OVERLAY_CLIP_H: f32 = 50.0;
 const TIMELINE_SEGMENT_V_GAP: f32 = 1.0;
 const TIMELINE_TRACK_GAP: f32 = 2.0;
 const TIMELINE_DRAG_GHOST_H: f32 = 50.0;
+const TIMELINE_UPPER_RESERVED_AREA: f32 = 47.0;
+const TIMELINE_LOWER_RESERVED_AREA: f32 = 52.0;
+const TIMELINE_BOTTOM_ADSORB_APRON: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy)]
 struct OverlayTrackLayout {
@@ -6916,8 +6953,8 @@ struct OverlayTrackLayout {
     lane: Rect,
     clip_min_y: f32,
     clip_h: f32,
-    /// `video | lock | hide | mute` `16×16` header icons (`24px` pitch).
-    header_icons: [Rect; 4],
+    /// `video | lock | hide | mute | more (...)` `16×16` header icons (`24px` pitch).
+    header_icons: [Rect; 5],
 }
 
 #[derive(Debug, Clone)]
@@ -6928,6 +6965,16 @@ struct TimelineTrackStackLayout {
     main_clip_h: f32,
     /// Overlay video tracks (`track_index = 1..=N`) ordered bottom-to-top above the main track.
     overlays: Vec<OverlayTrackLayout>,
+    /// Maximum vertical scroll offset in logical px (`0.0` when all tracks fit without scrolling).
+    max_scroll_y: f32,
+    /// Clamped vertical scroll offset actually applied to this layout.
+    scroll_y: f32,
+    /// CapCut `bottomAdsorbRect` (`Fill_Background_Level4` `#2F2F2F` + `1px #000000` top hairline)
+    /// pinning the Main Track at the bottom when overlay tracks push its natural bottom past `vp_bot`.
+    bottom_adsorb_rect: Option<Rect>,
+    /// Maximum visible Y for overlay tracks and overlay left headers (`adsorb_top` when adsorbed,
+    /// else `vp_bot`), allowing lower overlay tracks to peek cleanly behind `bottomAdsorbRect`.
+    overlay_clip_max_y: f32,
 }
 
 impl TimelineTrackStackLayout {
@@ -6943,37 +6990,55 @@ impl TimelineTrackStackLayout {
 }
 
 /// Computes the vertical stack of the main video track (`track_index == 0`) plus any overlay video
-/// tracks (`track_index >= 1`) stacked upward above it matching CapCut `MainTimeLineTrackBase.qml`.
+/// tracks (`track_index >= 1`), matching CapCut 10.0 `MainTimeLine.qml` (`bottomAdsorbRect` L1172-1193)
+/// and vertical scrolling.
 fn compute_timeline_track_stack(
     panel_rect: Rect,
     canvas: &TimelineCanvasLayout,
     main_clip_h: f32,
     overlay_count: usize,
     scroll_x: f32,
+    scroll_y: f32,
 ) -> TimelineTrackStackLayout {
-    let min_top = (canvas.header_divider.min.y + 4.0).round();
-    let max_bot = (canvas.scrollbar_rect.min.y - 6.0).max(min_top + 40.0).round();
-    let avail_h = (max_bot - min_top).max(40.0);
-    let clip_h = main_clip_h.min((avail_h - TIMELINE_SEGMENT_V_GAP * 2.0).max(36.0)).round();
+    let vp_top = canvas.header_divider.min.y.round();
+    let vp_bot = (canvas.scrollbar_rect.min.y - 2.0).max(vp_top + 40.0).round();
+    let vp_h = (vp_bot - vp_top).max(40.0);
+    let clip_h = main_clip_h.min((vp_h - TIMELINE_SEGMENT_V_GAP * 2.0).max(36.0)).round();
     let main_lane_h = clip_h + TIMELINE_SEGMENT_V_GAP * 2.0;
 
     let overlay_lane_h = TIMELINE_OVERLAY_CLIP_H + TIMELINE_SEGMENT_V_GAP * 2.0; // 52px
     let overlay_stride = overlay_lane_h + TIMELINE_TRACK_GAP; // 54px
-    let overlays_total_h = (overlay_count as f32) * overlay_stride;
 
-    // Preserve CapCut's centered main track when 0 overlays exist, and adsorb downward when overlays
-    // stack upward so upper tracks remain cleanly below the ruler.
-    let base_top = (canvas.drop_rect.center().y - main_lane_h * 0.5).round();
-    let desired_top = if overlay_count > 0 && base_top - overlays_total_h < min_top {
-        (min_top + overlays_total_h).min((max_bot - main_lane_h).max(min_top))
-    } else {
-        base_top.clamp(min_top, (max_bot - main_lane_h).max(min_top))
-    }
-    .round();
+    let (main_top, max_scroll_y, applied_scroll_y, bottom_adsorb_rect, overlay_clip_max_y) =
+        if overlay_count == 0 {
+            let offset = 64.0_f32.min(((vp_h - main_lane_h) * 0.5).max(6.0));
+            let top = (vp_top + offset).round();
+            (top, 0.0_f32, 0.0_f32, None, vp_bot)
+        } else {
+            let main_virtual_top =
+                TIMELINE_UPPER_RESERVED_AREA + (overlay_count as f32) * overlay_stride;
+            let content_h = main_virtual_top + main_lane_h + TIMELINE_LOWER_RESERVED_AREA;
+            let max_sy = (content_h - vp_h).max(0.0);
+            let sy = scroll_y.clamp(0.0, max_sy);
+            let natural_main_top = (vp_top + main_virtual_top - sy).round();
+            let natural_main_bot = natural_main_top + main_lane_h;
+            if natural_main_bot > vp_bot {
+                let pinned_top = (vp_bot - main_lane_h).round().max(vp_top);
+                let adsorb_top = (pinned_top - TIMELINE_BOTTOM_ADSORB_APRON).max(vp_top);
+                let adsorb_bot = (panel_rect.max.y - 2.0).max(vp_bot).round();
+                let adsorb_rect = Rect::from_min_max(
+                    Pos2::new(panel_rect.min.x, adsorb_top),
+                    Pos2::new(panel_rect.max.x - 6.0, adsorb_bot),
+                );
+                (pinned_top, max_sy, sy, Some(adsorb_rect), adsorb_top)
+            } else {
+                (natural_main_top, max_sy, sy, None, vp_bot)
+            }
+        };
 
     let main_lane = Rect::from_min_max(
-        Pos2::new(panel_rect.min.x, desired_top),
-        Pos2::new(panel_rect.max.x, desired_top + main_lane_h),
+        Pos2::new(panel_rect.min.x, main_top),
+        Pos2::new(panel_rect.max.x, main_top + main_lane_h),
     );
     let main_cy = main_lane.center().y.round();
     let mut header_icons = [Rect::NOTHING; 5];
@@ -6994,14 +7059,19 @@ fn compute_timeline_track_stack(
     let mut overlays = Vec::with_capacity(overlay_count);
     for idx in 0..overlay_count {
         let track_index = idx + 1;
-        let lane_bot = desired_top - TIMELINE_TRACK_GAP - (idx as f32) * overlay_stride;
-        let lane_top = lane_bot - overlay_lane_h;
+        let idx_from_top = overlay_count - track_index;
+        let lane_top = (vp_top
+            + TIMELINE_UPPER_RESERVED_AREA
+            + (idx_from_top as f32) * overlay_stride
+            - applied_scroll_y)
+            .round();
+        let lane_bot = lane_top + overlay_lane_h;
         let lane = Rect::from_min_max(
             Pos2::new(panel_rect.min.x, lane_top),
             Pos2::new(panel_rect.max.x, lane_bot),
         );
         let ov_cy = lane.center().y.round();
-        let mut ov_icons = [Rect::NOTHING; 4];
+        let mut ov_icons = [Rect::NOTHING; 5];
         for (i, r) in ov_icons.iter_mut().enumerate() {
             let cx = panel_rect.min.x + 15.0 + 24.0 * (i as f32);
             *r = Rect::from_center_size(Pos2::new(cx, ov_cy), Vec2::splat(16.0));
@@ -7017,9 +7087,13 @@ fn compute_timeline_track_stack(
 
     TimelineTrackStackLayout {
         main,
-        main_clip_min_y: desired_top + TIMELINE_SEGMENT_V_GAP,
+        main_clip_min_y: main_top + TIMELINE_SEGMENT_V_GAP,
         main_clip_h: clip_h,
         overlays,
+        max_scroll_y,
+        scroll_y: applied_scroll_y,
+        bottom_adsorb_rect,
+        overlay_clip_max_y,
     }
 }
 
@@ -7067,6 +7141,7 @@ fn snap_drag_start_secs(
     origin_x: f32,
     px_per_sec: f32,
     clip_dur_secs: f64,
+    ignore_clip_id: Option<u64>,
     state: &EditorWorkspaceState,
 ) -> (f64, Option<f32>) {
     let pps = px_per_sec.max(0.01);
@@ -7079,6 +7154,9 @@ fn snap_drag_start_secs(
     candidates.push(0.0_f64);
     candidates.push(state.timeline_playhead_secs.max(0.0));
     for c in &state.timeline_clips {
+        if ignore_clip_id == Some(c.id) {
+            continue;
+        }
         candidates.push(c.start_secs);
         candidates.push(c.end_secs());
     }
@@ -7151,7 +7229,16 @@ fn compute_timeline_drag_target(
 
     // Above the main track: snap horizontally and check existing overlay tracks or insert a new one.
     let (snapped_start, snap_line_x) =
-        snap_drag_start_secs(pointer.x, origin_x, px_per_sec, clip_dur_secs, state);
+        snap_drag_start_secs(pointer.x, origin_x, px_per_sec, clip_dur_secs, None, state);
+
+    if pointer.y >= stack.overlay_clip_max_y {
+        return TimelineDragTarget::InsertOverlayTrack {
+            insert_track_index: 1,
+            start_secs: snapped_start,
+            insert_line_y: stack.overlay_clip_max_y.round(),
+            snap_line_x,
+        };
+    }
 
     if let Some(top_ov) = stack.overlays.last() {
         if pointer.y < top_ov.lane.min.y {
@@ -7163,8 +7250,12 @@ fn compute_timeline_drag_target(
             };
         }
         for ov in stack.overlays.iter().rev() {
-            if pointer.y >= ov.lane.min.y && pointer.y <= ov.lane.max.y {
-                let edge_zone = (ov.lane.height() / 6.0).clamp(6.0, 10.0);
+            let ov_vis_max_y = ov.lane.max.y.min(stack.overlay_clip_max_y);
+            if ov.lane.min.y >= stack.overlay_clip_max_y {
+                continue;
+            }
+            if pointer.y >= ov.lane.min.y && pointer.y <= ov_vis_max_y {
+                let edge_zone = ((ov_vis_max_y - ov.lane.min.y) / 6.0).clamp(4.0, 10.0);
                 if pointer.y < ov.lane.min.y + edge_zone {
                     return TimelineDragTarget::InsertOverlayTrack {
                         insert_track_index: ov.track_index + 1,
@@ -7173,7 +7264,7 @@ fn compute_timeline_drag_target(
                         snap_line_x,
                     };
                 }
-                if pointer.y > ov.lane.max.y - edge_zone {
+                if ov_vis_max_y == ov.lane.max.y && pointer.y > ov.lane.max.y - edge_zone {
                     return TimelineDragTarget::InsertOverlayTrack {
                         insert_track_index: ov.track_index,
                         start_secs: snapped_start,
@@ -7200,11 +7291,11 @@ fn compute_timeline_drag_target(
                     snap_line_x,
                 };
             }
-            if pointer.y > ov.lane.max.y {
+            if pointer.y > ov_vis_max_y {
                 return TimelineDragTarget::InsertOverlayTrack {
                     insert_track_index: ov.track_index,
                     start_secs: snapped_start,
-                    insert_line_y: (ov.lane.max.y + 1.0).round(),
+                    insert_line_y: (ov_vis_max_y + 1.0).min(stack.overlay_clip_max_y).round(),
                     snap_line_x,
                 };
             }
@@ -7646,9 +7737,282 @@ fn apply_video_transform_rect(base: Rect, src_w: f32, tf: &VideoTransform) -> Re
     Rect::from_center_size(center, Vec2::new(base.width() * sx, base.height() * sy))
 }
 
-/// Renders the populated main track: expanded (`124px`) or folded (`28px`) header icons, `Cover` tile,
-/// placed video clips (`17px` title bar + adaptive filmstrip + configurable waveform strip, hover fade
-/// handles, left/right `6px` edge trim), blank-canvas click-to-deselect+seek, and drag-over ghost clip.
+/// Accumulated per-frame clip interactions shared across the overlay and main-track Z-passes.
+#[derive(Default)]
+struct TimelineClipPassOut {
+    clicked_clip: Option<u64>,
+    over_any_clip: bool,
+    trim_delta: Option<(u64, bool, f64, bool, bool)>,
+    volume_update: Option<(u64, f32, bool, bool)>,
+    volume_tooltip: Option<(Pos2, String)>,
+    started_body_drag: Option<TimelineClipDragState>,
+}
+
+/// Renders one Z-pass of Timeline clips (either overlay clips `main_pass == false` clipped above
+/// `bottomAdsorbRect`, or main-track clips `main_pass == true` clipped to `canvas_clip`).
+#[allow(clippy::too_many_arguments)]
+fn show_timeline_clips_pass(
+    ui: &mut egui::Ui,
+    clips: &[TimelineClip],
+    main_pass: bool,
+    clip_bounds: Rect,
+    stack: &TimelineTrackStackLayout,
+    origin_x: f32,
+    px_per_sec: f32,
+    waveform_size: AudioWaveformSize,
+    state: &EditorWorkspaceState,
+    ui_state: &mut EditorUiState,
+    editor_icons: &EditorIconTextures,
+    cleartype_text: &mut ClearTypeTextCache,
+    drag_media: Option<u64>,
+    pointer: Option<Pos2>,
+    out: &mut TimelineClipPassOut,
+) {
+    if !clip_bounds.is_positive() {
+        return;
+    }
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+
+    for clip in clips {
+        if (clip.track_index == 0) != main_pass {
+            continue;
+        }
+        let Some(asset) = state.media_by_id(clip.media_id).cloned() else {
+            continue;
+        };
+        let (clip_min_y, clip_band_h) = stack.clip_vertical_band(clip.track_index);
+        let track_locked = state.is_track_locked(clip.track_index);
+        let track_hidden = state.is_track_hidden(clip.track_index);
+        let track_muted = state.is_track_muted(clip.track_index);
+        let x0 = (origin_x + (clip.start_secs as f32) * px_per_sec).round();
+        let w = ((clip.duration_secs() as f32) * px_per_sec).round().max(4.0);
+        let clip_rect = Rect::from_min_size(Pos2::new(x0, clip_min_y), Vec2::new(w, clip_band_h));
+        let vis = clip_rect.intersect(clip_bounds);
+        if !vis.is_positive() {
+            continue;
+        }
+        let pointer_in_clip = pointer.is_some_and(|p| vis.contains(p));
+        if pointer_in_clip {
+            out.over_any_clip = true;
+        }
+
+        let resp = ui.interact(
+            vis,
+            egui::Id::NULL.with(("ed_tl_clip", clip.id)),
+            Sense::click_and_drag(),
+        );
+        if resp.clicked() && !track_locked {
+            out.clicked_clip = Some(clip.id);
+        }
+
+        // Left / right `6px` clip edge trim handles (`MainTimeLineSegmentVideo.qml`: `cursor_cut_left`/`right`).
+        let mut edge_hovered = false;
+        if !track_locked
+            && clip_rect.width() >= 14.0
+            && !ui_state.dragging_timeline_clip.is_some_and(|d| d.active)
+        {
+            for is_left in [true, false] {
+                let edge_rect = if is_left {
+                    Rect::from_min_size(clip_rect.min, Vec2::new(6.0, clip_rect.height()))
+                } else {
+                    Rect::from_min_size(
+                        Pos2::new(clip_rect.max.x - 6.0, clip_rect.min.y),
+                        Vec2::new(6.0, clip_rect.height()),
+                    )
+                };
+                let edge_vis = edge_rect.intersect(clip_bounds);
+                if !edge_vis.is_positive() {
+                    continue;
+                }
+                let eresp = ui.interact(
+                    edge_vis,
+                    egui::Id::NULL.with(("ed_tl_clip_trim", clip.id, is_left)),
+                    Sense::drag(),
+                );
+                if eresp.hovered() || eresp.dragged() {
+                    edge_hovered = true;
+                    out.over_any_clip = true;
+                    let cur = if is_left {
+                        &editor_icons.cursor_cut_left
+                    } else {
+                        &editor_icons.cursor_cut_right
+                    };
+                    ui.ctx().set_cursor_image(Some(cur.clone()));
+                }
+                if eresp.drag_started() || eresp.dragged() || eresp.drag_stopped() {
+                    let dx_secs = f64::from(eresp.drag_delta().x / px_per_sec.max(0.01));
+                    out.trim_delta = Some((
+                        clip.id,
+                        is_left,
+                        dx_secs,
+                        eresp.drag_started(),
+                        eresp.drag_stopped(),
+                    ));
+                }
+            }
+        }
+
+        // Interactive horizontal audio volume line (`MainTimeLineSegmentVideo.qml` `SegmentKeyFrameAudioLine`
+        // L1587-1693 + `VECreator.dll` `0x182a0b460`/`0x182a0b530` log dB curve + `0x182a0889a` `SizeVerCursor`).
+        let mut live_clip = clip.clone();
+        let has_audio_strip = asset.kind != MediaAssetKind::Photo;
+        let wave_h = waveform_size.waveform_height_px(clip_rect.height(), TIMELINE_CLIP_HEAD_H);
+        let wave_rect = Rect::from_min_max(
+            Pos2::new(
+                clip_rect.min.x,
+                (clip_rect.max.y - wave_h).max(clip_rect.min.y + TIMELINE_CLIP_HEAD_H),
+            ),
+            clip_rect.max,
+        );
+        let mut vol_hovered_or_dragged = false;
+        if has_audio_strip
+            && !track_locked
+            && ui_state.trimming_clip.is_none()
+            && !ui_state.dragging_timeline_clip.is_some_and(|d| d.active)
+            && wave_rect.height() >= 4.0
+            && clip_rect.width() >= 16.0
+        {
+            let cur_vol_y = wave_rect.min.y + volume_db_to_y(live_clip.volume_db, wave_rect.height());
+            let vol_hit = Rect::from_min_max(
+                Pos2::new(clip_rect.min.x + 6.0, cur_vol_y - 4.0),
+                Pos2::new(clip_rect.max.x - 6.0, cur_vol_y + 4.0),
+            )
+            .intersect(clip_bounds);
+            let is_dragging_this = ui_state.dragging_volume_clip_id == Some(clip.id);
+            let interact_rect = if is_dragging_this && !vol_hit.is_positive() {
+                vis
+            } else {
+                vol_hit
+            };
+            if interact_rect.is_positive() {
+                let vresp = ui.interact(
+                    interact_rect,
+                    egui::Id::NULL.with(("ed_tl_clip_vol", clip.id)),
+                    Sense::click_and_drag(),
+                );
+                let vol_pressed = vresp.is_pointer_button_down_on() || vresp.dragged();
+                if !edge_hovered && (vresp.hovered() || vol_pressed) {
+                    vol_hovered_or_dragged = true;
+                    out.over_any_clip = true;
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                }
+                if vol_pressed {
+                    let started = !is_dragging_this;
+                    if let Some(p) = vresp.interact_pointer_pos().or(pointer) {
+                        let new_db = if vresp.dragged() {
+                            let local_y = (p.y - wave_rect.min.y).clamp(0.0, wave_rect.height());
+                            let raw_db = y_to_volume_db(local_y, wave_rect.height());
+                            let rounded = (raw_db * 10.0).round() / 10.0;
+                            if rounded.abs() < 0.05 { 0.0 } else { rounded }
+                        } else {
+                            live_clip.volume_db
+                        };
+                        live_clip.volume_db = new_db;
+                        out.volume_update = Some((clip.id, new_db, started, false));
+                        let tip_local_y = (p.y - wave_rect.min.y)
+                            .clamp(-wave_rect.height() * 0.5, wave_rect.height());
+                        let tip_anchor = Pos2::new(
+                            p.x.clamp(vis.min.x, vis.max.x),
+                            wave_rect.min.y + tip_local_y,
+                        );
+                        out.volume_tooltip = Some((tip_anchor, format_volume_db_tip(new_db)));
+                    }
+                } else if is_dragging_this || vresp.drag_stopped() {
+                    out.volume_update = Some((clip.id, live_clip.volume_db, false, true));
+                }
+            }
+        }
+
+        // Start intra-timeline clip body drag candidate when pressing anywhere on the clip body
+        // outside trim edges and the audio volume line (`frame_020` -> `frame_024` -> `frame_026`).
+        if !track_locked
+            && !edge_hovered
+            && !vol_hovered_or_dragged
+            && ui_state.trimming_clip.is_none()
+            && ui_state.dragging_volume_clip_id.is_none()
+            && ui_state.dragging_timeline_clip.is_none()
+            && drag_media.is_none()
+            && !ui_state.playhead_scrubbing
+            && out.started_body_drag.is_none()
+            && resp.is_pointer_button_down_on()
+            && primary_down
+        {
+            if let Some(p) = resp.interact_pointer_pos().or(pointer) {
+                out.started_body_drag = Some(TimelineClipDragState {
+                    clip_id: clip.id,
+                    grab_offset_x: p.x - clip_rect.min.x,
+                    press_pos: p,
+                    active: false,
+                    undo_pushed: false,
+                    pending_insert_track: None,
+                    snap_line_x: None,
+                });
+            }
+        }
+
+        let selected = state.selected_timeline_clip_id == Some(clip.id)
+            || out
+                .volume_update
+                .is_some_and(|(id, _, _, stopped)| id == clip.id && !stopped);
+        let clip_hovered = pointer_in_clip
+            || edge_hovered
+            || vol_hovered_or_dragged
+            || ui_state.trimming_clip.is_some_and(|(id, _)| id == clip.id)
+            || ui_state
+                .dragging_timeline_clip
+                .is_some_and(|d| d.active && d.clip_id == clip.id);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(vis), |ui| {
+            ui.set_clip_rect(vis);
+            paint_timeline_clip(
+                ui,
+                clip_rect,
+                &live_clip,
+                &asset,
+                px_per_sec,
+                waveform_size,
+                track_muted,
+                vol_hovered_or_dragged,
+                ui_state,
+                cleartype_text,
+            );
+            if track_hidden || track_locked {
+                ui.painter().rect_filled(
+                    clip_rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                );
+            }
+            if selected {
+                ui.painter().rect_stroke(
+                    clip_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(2.0, Color32::WHITE),
+                    StrokeKind::Inside,
+                );
+            }
+            // Hover fade-in / fade-out circular anchors (`MainTimeLineSegmentVideo.qml` L402-436:
+            // `8×8` white ring + `4×4` dark core at bottom-left/right above waveform edge).
+            if clip_hovered && !track_locked && clip_rect.width() >= 24.0 {
+                let anchor_y = (clip_rect.max.y - wave_h.max(12.0))
+                    .clamp(clip_rect.min.y + 20.0, clip_rect.max.y - 6.0)
+                    .round();
+                for ax in [clip_rect.min.x + 5.0, clip_rect.max.x - 5.0] {
+                    let center = Pos2::new(ax.round(), anchor_y);
+                    ui.painter().circle_filled(center, 4.0, Color32::WHITE);
+                    ui.painter()
+                        .circle_filled(center, 2.0, Color32::from_rgb(0x14, 0x14, 0x14));
+                }
+            }
+        });
+    }
+}
+
+/// Renders the populated timeline track stack in exact CapCut Z-order:
+/// 1. Vertically scrollable overlay video tracks (`track_index >= 1`) + 5-icon headers + overlay clips,
+///    clipped strictly above `bottomAdsorbRect` when adsorbed.
+/// 2. CapCut `bottomAdsorbRect` (`Fill_Background_Level4` `#2F2F2F` + `1px #000000` top hairline).
+/// 3. Main video track (`track_index == 0`) lane, 5-icon header, `Cover` tile, and main clips.
+/// 4. Active clip/media drag cues (placeholders, cyan insert/snap lines, `50px` ghost) + vertical scrollbar.
 /// Returns `(over_any_clip, hovered_header_tooltip)`.
 #[allow(clippy::too_many_arguments)]
 fn show_main_track_content(
@@ -7672,18 +8036,194 @@ fn show_main_track_content(
     } else {
         TIMELINE_EMPTY_MAIN_CLIP_H
     };
-    let overlay_count = state.overlay_track_count();
-    let stack = compute_timeline_track_stack(
+    let mut stack = compute_timeline_track_stack(
         panel_rect,
         canvas,
         clip_h,
-        overlay_count,
+        state.overlay_track_count(),
         ui_state.timeline_scroll_x,
+        ui_state.timeline_scroll_y,
     );
+    ui_state.timeline_scroll_y = stack.scroll_y;
+
+    // Process active intra-timeline clip body drag BEFORE painting so the clip slides with 0-frame lag
+    // (matching CapCut's realtime horizontal slide in `frame_024` + vertical track switch/insertion).
+    let (primary_down, esc_pressed) =
+        ui.input(|i| (i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
+    if ui_state.trimming_clip.is_some()
+        || ui_state.dragging_volume_clip_id.is_some()
+        || ui_state.playhead_scrubbing
+        || drag_media.is_some()
+    {
+        ui_state.dragging_timeline_clip = None;
+    } else if let Some(mut drag) = ui_state.dragging_timeline_clip {
+        let mut recompute_stack = false;
+        if esc_pressed {
+            if drag.active && drag.undo_pushed {
+                if let Some(prev) = state.timeline_undo_stack.pop() {
+                    state.timeline_clips = prev;
+                    state.finish_clip_move_cleanup();
+                    recompute_stack = true;
+                }
+            }
+            ui_state.dragging_timeline_clip = None;
+        } else if !primary_down {
+            if drag.active {
+                if let Some((ins_track, _, start_secs)) = drag.pending_insert_track {
+                    let prev_ov = state.overlay_track_count();
+                    state.move_timeline_clip(drag.clip_id, ins_track, start_secs, true);
+                    if state.overlay_track_count() > prev_ov && ins_track > prev_ov {
+                        ui_state.timeline_scroll_y = 0.0;
+                    }
+                }
+                state.finish_clip_move_cleanup();
+                ui_state.reset_player_cache();
+                recompute_stack = true;
+            }
+            ui_state.dragging_timeline_clip = None;
+        } else if let Some(p) = pointer {
+            if !drag.active && (p - drag.press_pos).length() >= 4.0 {
+                drag.active = true;
+                state.selected_timeline_clip_id = Some(drag.clip_id);
+                if !drag.undo_pushed {
+                    state.timeline_undo_stack.push(state.timeline_clips.clone());
+                    state.timeline_redo_stack.clear();
+                    drag.undo_pushed = true;
+                }
+            }
+            if drag.active {
+                ui.ctx().request_repaint();
+                if let Some((cur_track, clip_dur)) = state
+                    .timeline_clips
+                    .iter()
+                    .find(|c| c.id == drag.clip_id)
+                    .map(|c| (c.track_index, c.duration_secs()))
+                {
+                    let raw_left_x = p.x - drag.grab_offset_x;
+                    let (snapped_start, snap_x) = snap_drag_start_secs(
+                        raw_left_x,
+                        origin_x,
+                        px_per_sec,
+                        clip_dur,
+                        Some(drag.clip_id),
+                        state,
+                    );
+                    drag.snap_line_x = snap_x;
+                    drag.pending_insert_track = None;
+
+                    if p.y >= stack.main.lane.min.y {
+                        if cur_track == 0
+                            || state.timeline.main_track_magnet
+                            || !state.has_overlap_on_track(0, snapped_start, clip_dur, Some(drag.clip_id))
+                        {
+                            state.move_timeline_clip(drag.clip_id, 0, snapped_start, false);
+                        }
+                    } else {
+                        let main_count = state
+                            .timeline_clips
+                            .iter()
+                            .filter(|c| c.track_index == 0)
+                            .count();
+                        let can_leave_main = cur_track > 0 || main_count > 1;
+                        if can_leave_main {
+                            if let Some(top_ov) = stack.overlays.last().copied() {
+                                if p.y < top_ov.lane.min.y {
+                                    let other_on_top = state
+                                        .timeline_clips
+                                        .iter()
+                                        .filter(|c| c.track_index == top_ov.track_index && c.id != drag.clip_id)
+                                        .count();
+                                    if cur_track != top_ov.track_index || other_on_top > 0 {
+                                        drag.pending_insert_track = Some((
+                                            top_ov.track_index + 1,
+                                            (top_ov.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                                            snapped_start,
+                                        ));
+                                    }
+                                    if cur_track > 0 {
+                                        state.move_timeline_clip(drag.clip_id, cur_track, snapped_start, false);
+                                    }
+                                } else {
+                                    let mut matched_ov = false;
+                                    for ov in stack.overlays.iter().rev() {
+                                        let ov_vis_max_y = ov.lane.max.y.min(stack.overlay_clip_max_y);
+                                        if ov.lane.min.y >= stack.overlay_clip_max_y {
+                                            continue;
+                                        }
+                                        if p.y >= ov.lane.min.y && p.y <= ov_vis_max_y {
+                                            matched_ov = true;
+                                            if !state.has_overlap_on_track(
+                                                ov.track_index,
+                                                snapped_start,
+                                                clip_dur,
+                                                Some(drag.clip_id),
+                                            ) {
+                                                state.move_timeline_clip(
+                                                    drag.clip_id,
+                                                    ov.track_index,
+                                                    snapped_start,
+                                                    false,
+                                                );
+                                            } else {
+                                                drag.pending_insert_track = Some((
+                                                    ov.track_index + 1,
+                                                    (ov.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                                                    snapped_start,
+                                                ));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    if !matched_ov && cur_track > 0 {
+                                        state.move_timeline_clip(drag.clip_id, cur_track, snapped_start, false);
+                                    }
+                                }
+                            } else {
+                                drag.pending_insert_track = Some((
+                                    1,
+                                    (stack.main.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                                    snapped_start,
+                                ));
+                            }
+                        } else {
+                            state.move_timeline_clip(drag.clip_id, 0, snapped_start, false);
+                        }
+                    }
+                }
+            }
+            ui_state.dragging_timeline_clip = Some(drag);
+        } else {
+            ui_state.dragging_timeline_clip = Some(drag);
+        }
+        if recompute_stack {
+            stack = compute_timeline_track_stack(
+                panel_rect,
+                canvas,
+                clip_h,
+                state.overlay_track_count(),
+                ui_state.timeline_scroll_x,
+                ui_state.timeline_scroll_y,
+            );
+            ui_state.timeline_scroll_y = stack.scroll_y;
+        }
+    }
+
     let layout = stack.main;
     let canvas_clip = Rect::from_min_max(
         Pos2::new(canvas.header_divider.max.x, canvas.header_divider.min.y),
         Pos2::new(panel_rect.max.x - 6.0, canvas.scrollbar_rect.min.y - 2.0),
+    );
+    let overlay_canvas_clip = Rect::from_min_max(
+        canvas_clip.min,
+        Pos2::new(canvas_clip.max.x, stack.overlay_clip_max_y.min(canvas_clip.max.y)),
+    );
+    let overlay_header_clip = Rect::from_min_max(
+        Pos2::new(panel_rect.min.x, canvas.header_divider.min.y),
+        Pos2::new(canvas.header_divider.min.x, stack.overlay_clip_max_y),
+    );
+    let main_header_clip = Rect::from_min_max(
+        Pos2::new(panel_rect.min.x, canvas.header_divider.min.y),
+        Pos2::new(canvas.header_divider.min.x, canvas.scrollbar_rect.min.y),
     );
     let mut header_tip: Option<(Pos2, &'static str)> = None;
     ui_state.pending_timeline_drop = None;
@@ -7691,125 +8231,274 @@ fn show_main_track_content(
     // Blank canvas click deselects the Timeline clip (`Project | Details`) AND jumps playhead to clicked X.
     let blank_resp = ui.interact(canvas_clip, egui::Id::NULL.with("ed_tl_canvas_blank"), Sense::click());
 
-    // Track lane surfaces (`MainTimeLineTrackBase.qml` L20–48):
-    // - Main track (`#292929` lane across canvas, `#2A2A2A` left header band — `50px` while empty/1st drag,
-    //   `clip_h + 2px` = `76px` once populated)
-    // - Overlay video tracks (`#292929` normal, `#2F2F2F` + `1px #333333` top/bottom border when highlighted).
-    let selected_track = state.selected_timeline_clip().map(|c| c.track_index);
+    let dragging_clip_active = ui_state.dragging_timeline_clip.is_some_and(|d| d.active);
+    let selected_track = if dragging_clip_active {
+        None
+    } else {
+        state.selected_timeline_clip().map(|c| c.track_index)
+    };
+    let clips = state.timeline_clips.clone();
+    let waveform_size = state.main_track.waveform_size;
+    let mut clip_pass_out = TimelineClipPassOut {
+        over_any_clip: ui_state.trimming_clip.is_some()
+            || ui_state.dragging_volume_clip_id.is_some()
+            || ui_state.dragging_timeline_clip.is_some(),
+        ..TimelineClipPassOut::default()
+    };
+
+    // --- Z-Pass 1: Overlay video tracks (`track_index >= 1`) clipped strictly above `bottomAdsorbRect` ---
     if has_clips || drag_media.is_some() {
+        for ov in &stack.overlays {
+            let highlighted = selected_track == Some(ov.track_index);
+            let lane_bg = if highlighted {
+                Color32::from_rgb(0x2E, 0x2E, 0x2E)
+            } else {
+                Color32::from_rgb(0x28, 0x28, 0x28)
+            };
+            let ov_canvas_lane = Rect::from_min_max(
+                Pos2::new(overlay_canvas_clip.min.x, ov.lane.min.y),
+                Pos2::new(overlay_canvas_clip.max.x, ov.lane.max.y),
+            )
+            .intersect(overlay_canvas_clip);
+            if ov_canvas_lane.is_positive() {
+                ui.painter()
+                    .rect_filled(ov_canvas_lane, CornerRadius::ZERO, lane_bg);
+                if highlighted {
+                    let line_col = Color32::from_rgb(0x33, 0x33, 0x33);
+                    if ov.lane.min.y >= overlay_canvas_clip.min.y {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(ov_canvas_lane.min.x, ov.lane.min.y),
+                                Vec2::new(ov_canvas_lane.width(), 1.0),
+                            ),
+                            CornerRadius::ZERO,
+                            line_col,
+                        );
+                    }
+                    if ov.lane.max.y - 1.0 <= overlay_canvas_clip.max.y {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(ov_canvas_lane.min.x, ov.lane.max.y - 1.0),
+                                Vec2::new(ov_canvas_lane.width(), 1.0),
+                            ),
+                            CornerRadius::ZERO,
+                            line_col,
+                        );
+                    }
+                }
+            }
+            let ov_header_band = Rect::from_min_max(
+                Pos2::new(panel_rect.min.x, ov.lane.min.y),
+                Pos2::new(canvas.header_divider.min.x, ov.lane.max.y),
+            )
+            .intersect(overlay_header_clip);
+            if ov_header_band.is_positive() {
+                ui.painter().rect_filled(
+                    ov_header_band,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(0x29, 0x29, 0x29),
+                );
+                if !ui_state.timeline_header_folded {
+                    let hlane_resp = ui.interact(
+                        ov_header_band,
+                        egui::Id::NULL.with(("ed_ov_th_lane_ctx", ov.track_index)),
+                        Sense::click(),
+                    );
+                    if hlane_resp.secondary_clicked() {
+                        let anchor = hlane_resp.interact_pointer_pos().unwrap_or_else(|| {
+                            Pos2::new(ov.header_icons[4].min.x, ov.header_icons[4].max.y + 4.0)
+                        });
+                        ui_state.track_more_anchor = anchor;
+                        ui_state.track_more_menu_open = true;
+                        ui_state.track_more_submenu = None;
+                        ui_state.track_fold_menu_open = false;
+                    }
+                    let ov_locked = state.is_track_locked(ov.track_index);
+                    let ov_hidden = state.is_track_hidden(ov.track_index);
+                    let ov_muted = state.is_track_muted(ov.track_index);
+                    let ov_icons: [(&egui::TextureHandle, u8); 5] = [
+                        (&editor_icons.th_video, 0),
+                        (if ov_locked { &editor_icons.th_lock_on } else { &editor_icons.th_lock_off }, 1),
+                        (if ov_hidden { &editor_icons.th_hide_on } else { &editor_icons.th_hide_off }, 2),
+                        (if ov_muted { &editor_icons.th_mute_on } else { &editor_icons.th_mute_off }, 3),
+                        (&editor_icons.th_more, 4),
+                    ];
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(overlay_header_clip), |ui| {
+                        ui.set_clip_rect(overlay_header_clip);
+                        for (tex, code) in ov_icons {
+                            let r = ov.header_icons[code as usize];
+                            if !r.intersect(overlay_header_clip).is_positive() {
+                                continue;
+                            }
+                            if code > 0 {
+                                let hit = r.expand(3.0).intersect(overlay_header_clip);
+                                if hit.height() >= 8.0 {
+                                    let resp = ui.interact(
+                                        hit,
+                                        egui::Id::NULL.with(("ed_ov_th_icon", ov.track_index, code)),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(
+                                            r.expand(3.0),
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                        );
+                                        if !ui_state.track_more_menu_open {
+                                            let tip = match code {
+                                                1 => if ov_locked { "Unlock track" } else { "Lock track" },
+                                                2 => if ov_hidden { "Show track" } else { "Hide track" },
+                                                3 => if ov_muted { "Unmute track" } else { "Mute track" },
+                                                _ => "Track settings",
+                                            };
+                                            header_tip = Some((Pos2::new(r.center().x, r.max.y), tip));
+                                        }
+                                    }
+                                    if resp.clicked() {
+                                        match code {
+                                            1 => state.toggle_track_locked(ov.track_index),
+                                            2 => state.toggle_track_hidden(ov.track_index),
+                                            3 => state.toggle_track_muted(ov.track_index),
+                                            _ => {
+                                                ui_state.track_more_menu_open = !ui_state.track_more_menu_open;
+                                                ui_state.track_more_submenu = None;
+                                                ui_state.track_more_anchor = Pos2::new(
+                                                    r.min.x.round(),
+                                                    (r.max.y + 6.0).round(),
+                                                );
+                                                ui_state.track_fold_menu_open = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ui.painter().image(tex.id(), r, uv, Color32::WHITE);
+                        }
+                    });
+                } else {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(overlay_header_clip), |ui| {
+                        ui.set_clip_rect(overlay_header_clip);
+                        let r = Rect::from_center_size(
+                            Pos2::new((panel_rect.min.x + 14.0).round(), ov.lane.center().y.round()),
+                            Vec2::splat(16.0),
+                        );
+                        if r.intersect(overlay_header_clip).is_positive() {
+                            ui.painter().image(editor_icons.th_video.id(), r, uv, Color32::WHITE);
+                        }
+                    });
+                }
+            }
+        }
+
+        // Overlay clips (`track_index >= 1`), clipped strictly above `bottomAdsorbRect`.
+        show_timeline_clips_pass(
+            ui,
+            &clips,
+            false,
+            overlay_canvas_clip,
+            &stack,
+            origin_x,
+            px_per_sec,
+            waveform_size,
+            state,
+            ui_state,
+            editor_icons,
+            cleartype_text,
+            drag_media,
+            pointer,
+            &mut clip_pass_out,
+        );
+    }
+
+    // --- Z-Pass 2: CapCut `bottomAdsorbRect` (`MainTimeLine.qml:1172-1193`: `#2F2F2F` + `1px #000000` top border) ---
+    let adsorbed = stack.bottom_adsorb_rect.is_some();
+    if let Some(adsorb_rect) = stack.bottom_adsorb_rect {
+        ui.painter().rect_filled(
+            adsorb_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgb(0x2F, 0x2F, 0x2F),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(adsorb_rect.min, Vec2::new(adsorb_rect.width(), 1.0)),
+            CornerRadius::ZERO,
+            Color32::BLACK,
+        );
+        let div_seg = Rect::from_min_max(
+            Pos2::new(canvas.header_divider.min.x, adsorb_rect.min.y + 1.0),
+            Pos2::new(canvas.header_divider.max.x, adsorb_rect.max.y),
+        );
+        if div_seg.is_positive() {
+            ui.painter().rect_filled(
+                div_seg,
+                CornerRadius::ZERO,
+                Color32::from_rgb(0x14, 0x14, 0x14),
+            );
+        }
+    }
+
+    // --- Z-Pass 3: Main track (`track_index == 0`) lane, 5-icon header, `Cover`, and main clips ---
+    if has_clips || drag_media.is_some() {
+        let main_highlighted = selected_track == Some(0);
+        let main_lane_bg = match (adsorbed, main_highlighted) {
+            (true, true) => Color32::from_rgb(0x37, 0x37, 0x37),
+            (true, false) => Color32::from_rgb(0x32, 0x32, 0x32),
+            (false, true) => Color32::from_rgb(0x2E, 0x2E, 0x2E),
+            (false, false) => Color32::from_rgb(0x28, 0x28, 0x28),
+        };
         let main_canvas_lane = Rect::from_min_max(
             Pos2::new(canvas_clip.min.x, layout.lane.min.y),
             Pos2::new(canvas_clip.max.x, layout.lane.max.y),
         )
         .intersect(canvas_clip);
         if main_canvas_lane.is_positive() {
-            ui.painter().rect_filled(
-                main_canvas_lane,
-                CornerRadius::ZERO,
-                Color32::from_rgb(0x29, 0x29, 0x29),
-            );
+            ui.painter()
+                .rect_filled(main_canvas_lane, CornerRadius::ZERO, main_lane_bg);
+            if main_highlighted {
+                let border_col = if adsorbed {
+                    Color32::from_rgb(0x3D, 0x3D, 0x3D)
+                } else {
+                    Color32::from_rgb(0x33, 0x33, 0x33)
+                };
+                if layout.lane.min.y >= canvas_clip.min.y {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(main_canvas_lane.min.x, layout.lane.min.y),
+                            Vec2::new(main_canvas_lane.width(), 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        border_col,
+                    );
+                }
+                if layout.lane.max.y - 1.0 <= canvas_clip.max.y {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(main_canvas_lane.min.x, layout.lane.max.y - 1.0),
+                            Vec2::new(main_canvas_lane.width(), 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        border_col,
+                    );
+                }
+            }
         }
         let header_band = Rect::from_min_max(
-            Pos2::new(panel_rect.min.x, layout.lane.min.y.max(canvas.header_divider.min.y)),
-            Pos2::new(canvas.header_divider.min.x, layout.lane.max.y.min(canvas.scrollbar_rect.min.y)),
-        );
-        ui.painter()
-            .rect_filled(header_band, CornerRadius::ZERO, Color32::from_rgb(0x2A, 0x2A, 0x2A));
-
-        for ov in &stack.overlays {
-            let highlighted = selected_track == Some(ov.track_index);
-            let lane_bg = if highlighted {
+            Pos2::new(panel_rect.min.x, layout.lane.min.y),
+            Pos2::new(canvas.header_divider.min.x, layout.lane.max.y),
+        )
+        .intersect(main_header_clip);
+        if header_band.is_positive() {
+            let hdr_bg = if adsorbed {
                 Color32::from_rgb(0x2F, 0x2F, 0x2F)
             } else {
                 Color32::from_rgb(0x29, 0x29, 0x29)
             };
-            let ov_canvas_lane = Rect::from_min_max(
-                Pos2::new(canvas_clip.min.x, ov.lane.min.y),
-                Pos2::new(canvas_clip.max.x, ov.lane.max.y),
-            )
-            .intersect(canvas_clip);
-            if ov_canvas_lane.is_positive() {
-                ui.painter()
-                    .rect_filled(ov_canvas_lane, CornerRadius::ZERO, lane_bg);
-                if highlighted {
-                    let line_col = Color32::from_rgb(0x33, 0x33, 0x33);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(ov_canvas_lane.min, Vec2::new(ov_canvas_lane.width(), 1.0)),
-                        CornerRadius::ZERO,
-                        line_col,
-                    );
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(ov_canvas_lane.min.x, ov_canvas_lane.max.y - 1.0),
-                            Vec2::new(ov_canvas_lane.width(), 1.0),
-                        ),
-                        CornerRadius::ZERO,
-                        line_col,
-                    );
-                }
-            }
-            let ov_header_band = Rect::from_min_max(
-                Pos2::new(panel_rect.min.x, ov.lane.min.y.max(canvas.header_divider.min.y)),
-                Pos2::new(canvas.header_divider.min.x, ov.lane.max.y.min(canvas.scrollbar_rect.min.y)),
-            );
-            if ov_header_band.is_positive() {
-                ui.painter()
-                    .rect_filled(ov_header_band, CornerRadius::ZERO, lane_bg);
-                if !ui_state.timeline_header_folded {
-                    let ov_locked = state.is_track_locked(ov.track_index);
-                    let ov_hidden = state.is_track_hidden(ov.track_index);
-                    let ov_muted = state.is_track_muted(ov.track_index);
-                    let ov_icons: [(&egui::TextureHandle, u8); 4] = [
-                        (&editor_icons.th_video, 0),
-                        (if ov_locked { &editor_icons.th_lock_on } else { &editor_icons.th_lock_off }, 1),
-                        (if ov_hidden { &editor_icons.th_hide_on } else { &editor_icons.th_hide_off }, 2),
-                        (if ov_muted { &editor_icons.th_mute_on } else { &editor_icons.th_mute_off }, 3),
-                    ];
-                    for (tex, code) in ov_icons {
-                        let r = ov.header_icons[code as usize];
-                        if code > 0 {
-                            let hit = r.expand(3.0);
-                            let resp = ui.interact(
-                                hit,
-                                egui::Id::NULL.with(("ed_ov_th_icon", ov.track_index, code)),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().rect_filled(
-                                    hit,
-                                    CornerRadius::same(3),
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                );
-                                let tip = match code {
-                                    1 => if ov_locked { "Unlock track" } else { "Lock track" },
-                                    2 => if ov_hidden { "Show track" } else { "Hide track" },
-                                    _ => if ov_muted { "Unmute track" } else { "Mute track" },
-                                };
-                                header_tip = Some((Pos2::new(r.center().x, r.max.y), tip));
-                            }
-                            if resp.clicked() {
-                                match code {
-                                    1 => state.toggle_track_locked(ov.track_index),
-                                    2 => state.toggle_track_hidden(ov.track_index),
-                                    _ => state.toggle_track_muted(ov.track_index),
-                                }
-                            }
-                        }
-                        ui.painter().image(tex.id(), r, uv, Color32::WHITE);
-                    }
-                } else {
-                    let r = Rect::from_center_size(
-                        Pos2::new((panel_rect.min.x + 14.0).round(), ov.lane.center().y.round()),
-                        Vec2::splat(16.0),
-                    );
-                    ui.painter().image(editor_icons.th_video.id(), r, uv, Color32::WHITE);
-                }
-            }
+            ui.painter()
+                .rect_filled(header_band, CornerRadius::ZERO, hdr_bg);
         }
     }
 
-    // Track header icons (`TimeLineTrackHeader.qml` L123-245):
+    // Main track header icons (`TimeLineTrackHeader.qml` L123-245):
     // - Expanded (`124px`): `video | lock | hide | mute | more (...)` + right-click track settings menu.
     // - Folded (`28px` populated): single centered `...` (`th_more`) opening Lock/Hide/Mute menu.
     if !ui_state.timeline_header_folded {
@@ -7817,20 +8506,23 @@ fn show_main_track_content(
             let header_lane = Rect::from_min_max(
                 Pos2::new(panel_rect.min.x, layout.lane.min.y),
                 Pos2::new(canvas.header_divider.min.x, layout.lane.max.y),
-            );
-            let hlane_resp = ui.interact(
-                header_lane,
-                egui::Id::NULL.with("ed_th_lane_ctx"),
-                Sense::click(),
-            );
-            if hlane_resp.secondary_clicked() {
-                let anchor = hlane_resp
-                    .interact_pointer_pos()
-                    .unwrap_or_else(|| Pos2::new(layout.header_icons[4].min.x, layout.header_icons[4].max.y + 4.0));
-                ui_state.track_more_anchor = anchor;
-                ui_state.track_more_menu_open = true;
-                ui_state.track_more_submenu = None;
-                ui_state.track_fold_menu_open = false;
+            )
+            .intersect(main_header_clip);
+            if header_lane.is_positive() {
+                let hlane_resp = ui.interact(
+                    header_lane,
+                    egui::Id::NULL.with("ed_th_lane_ctx"),
+                    Sense::click(),
+                );
+                if hlane_resp.secondary_clicked() {
+                    let anchor = hlane_resp.interact_pointer_pos().unwrap_or_else(|| {
+                        Pos2::new(layout.header_icons[4].min.x, layout.header_icons[4].max.y + 4.0)
+                    });
+                    ui_state.track_more_anchor = anchor;
+                    ui_state.track_more_menu_open = true;
+                    ui_state.track_more_submenu = None;
+                    ui_state.track_fold_menu_open = false;
+                }
             }
         }
         let icons: [(Option<&egui::TextureHandle>, u8); 5] = if has_clips {
@@ -7859,45 +8551,50 @@ fn show_main_track_content(
                 (None, 4),
             ]
         };
-        for (tex, code) in icons {
-            let Some(tex) = tex else { continue };
-            let r = layout.header_icons[code as usize];
-            if has_clips && code > 0 {
-                let hit = r.expand(3.0);
-                let resp = ui.interact(hit, egui::Id::NULL.with(("ed_th_icon", code)), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        hit,
-                        CornerRadius::same(3),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                    );
-                    if !ui_state.track_more_menu_open {
-                        let tip = match code {
-                            1 => if state.main_track.locked { "Unlock track" } else { "Lock track" },
-                            2 => if state.main_track.hidden { "Show track" } else { "Hide track" },
-                            3 => if state.main_track.muted { "Unmute track" } else { "Mute track" },
-                            _ => "Track settings",
-                        };
-                        header_tip = Some((Pos2::new(r.center().x, r.max.y), tip));
-                    }
-                }
-                if resp.clicked() {
-                    match code {
-                        1 => state.main_track.locked = !state.main_track.locked,
-                        2 => state.main_track.hidden = !state.main_track.hidden,
-                        3 => state.main_track.muted = !state.main_track.muted,
-                        _ => {
-                            ui_state.track_more_menu_open = !ui_state.track_more_menu_open;
-                            ui_state.track_more_submenu = None;
-                            ui_state.track_more_anchor = Pos2::new(r.min.x.round(), (r.max.y + 6.0).round());
-                            ui_state.track_fold_menu_open = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(main_header_clip), |ui| {
+            ui.set_clip_rect(main_header_clip);
+            for (tex, code) in icons {
+                let Some(tex) = tex else { continue };
+                let r = layout.header_icons[code as usize];
+                if has_clips && code > 0 {
+                    let hit = r.expand(3.0).intersect(main_header_clip);
+                    if hit.is_positive() {
+                        let resp = ui.interact(hit, egui::Id::NULL.with(("ed_th_icon", code)), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                r.expand(3.0),
+                                CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                            );
+                            if !ui_state.track_more_menu_open {
+                                let tip = match code {
+                                    1 => if state.main_track.locked { "Unlock track" } else { "Lock track" },
+                                    2 => if state.main_track.hidden { "Show track" } else { "Hide track" },
+                                    3 => if state.main_track.muted { "Unmute track" } else { "Mute track" },
+                                    _ => "Track settings",
+                                };
+                                header_tip = Some((Pos2::new(r.center().x, r.max.y), tip));
+                            }
+                        }
+                        if resp.clicked() {
+                            match code {
+                                1 => state.main_track.locked = !state.main_track.locked,
+                                2 => state.main_track.hidden = !state.main_track.hidden,
+                                3 => state.main_track.muted = !state.main_track.muted,
+                                _ => {
+                                    ui_state.track_more_menu_open = !ui_state.track_more_menu_open;
+                                    ui_state.track_more_submenu = None;
+                                    ui_state.track_more_anchor = Pos2::new(r.min.x.round(), (r.max.y + 6.0).round());
+                                    ui_state.track_fold_menu_open = false;
+                                }
+                            }
                         }
                     }
                 }
+                ui.painter().image(tex.id(), r, uv, Color32::WHITE);
             }
-            ui.painter().image(tex.id(), r, uv, Color32::WHITE);
-        }
+        });
     } else if has_clips {
         // Folded populated header (`28px`, `TimeLineTrackHeader.qml` L123-148): centered `...` icon.
         let r = Rect::from_center_size(
@@ -7972,205 +8669,43 @@ fn show_main_track_content(
         }
     }
 
-    // Placed clips (`MainTimeLineSegmentVideo.qml`): filmstrip + waveform + draggable volume line +
-    // hover fade handles + edge trim.
-    let clips = state.timeline_clips.clone();
-    let mut clicked_clip: Option<u64> = None;
-    let mut over_any_clip =
-        ui_state.trimming_clip.is_some() || ui_state.dragging_volume_clip_id.is_some();
-    let mut trim_delta: Option<(u64, bool, f64, bool, bool)> = None;
-    let mut volume_update: Option<(u64, f32, bool, bool)> = None;
-    let mut volume_tooltip: Option<(Pos2, String)> = None;
-    let waveform_size = state.main_track.waveform_size;
-
-    for clip in &clips {
-        let Some(asset) = state.media_by_id(clip.media_id).cloned() else {
-            continue;
-        };
-        let (clip_min_y, clip_band_h) = stack.clip_vertical_band(clip.track_index);
-        let track_locked = state.is_track_locked(clip.track_index);
-        let track_hidden = state.is_track_hidden(clip.track_index);
-        let track_muted = state.is_track_muted(clip.track_index);
-        let x0 = (origin_x + (clip.start_secs as f32) * px_per_sec).round();
-        let w = ((clip.duration_secs() as f32) * px_per_sec).round().max(4.0);
-        let clip_rect = Rect::from_min_size(Pos2::new(x0, clip_min_y), Vec2::new(w, clip_band_h));
-        let vis = clip_rect.intersect(canvas_clip);
-        if !vis.is_positive() {
-            continue;
-        }
-        let pointer_in_clip = pointer.is_some_and(|p| vis.contains(p));
-        if pointer_in_clip {
-            over_any_clip = true;
-        }
-
-        let resp = ui.interact(vis, egui::Id::NULL.with(("ed_tl_clip", clip.id)), Sense::click());
-        if resp.clicked() && !track_locked {
-            clicked_clip = Some(clip.id);
-        }
-
-        // Left / right `6px` clip edge trim handles (`MainTimeLineSegmentVideo.qml`: `cursor_cut_left`/`right`).
-        let mut edge_hovered = false;
-        if !track_locked && clip_rect.width() >= 14.0 {
-            for is_left in [true, false] {
-                let edge_rect = if is_left {
-                    Rect::from_min_size(clip_rect.min, Vec2::new(6.0, clip_rect.height()))
-                } else {
-                    Rect::from_min_size(
-                        Pos2::new(clip_rect.max.x - 6.0, clip_rect.min.y),
-                        Vec2::new(6.0, clip_rect.height()),
-                    )
-                };
-                let edge_vis = edge_rect.intersect(canvas_clip);
-                if !edge_vis.is_positive() {
-                    continue;
-                }
-                let eresp = ui.interact(
-                    edge_vis,
-                    egui::Id::NULL.with(("ed_tl_clip_trim", clip.id, is_left)),
-                    Sense::drag(),
-                );
-                if eresp.hovered() || eresp.dragged() {
-                    edge_hovered = true;
-                    over_any_clip = true;
-                    let cur = if is_left {
-                        &editor_icons.cursor_cut_left
-                    } else {
-                        &editor_icons.cursor_cut_right
-                    };
-                    ui.ctx().set_cursor_image(Some(cur.clone()));
-                }
-                if eresp.drag_started() || eresp.dragged() || eresp.drag_stopped() {
-                    let dx_secs = f64::from(eresp.drag_delta().x / px_per_sec.max(0.01));
-                    trim_delta = Some((
-                        clip.id,
-                        is_left,
-                        dx_secs,
-                        eresp.drag_started(),
-                        eresp.drag_stopped(),
-                    ));
-                }
-            }
-        }
-
-        // Interactive horizontal audio volume line (`MainTimeLineSegmentVideo.qml` `SegmentKeyFrameAudioLine`
-        // L1587-1693 + `VECreator.dll` `0x182a0b460`/`0x182a0b530` log dB curve + `0x182a0889a` `SizeVerCursor`).
-        let mut live_clip = clip.clone();
-        let has_audio_strip = asset.kind != MediaAssetKind::Photo;
-        let wave_h = waveform_size.waveform_height_px(clip_rect.height(), TIMELINE_CLIP_HEAD_H);
-        let wave_rect = Rect::from_min_max(
-            Pos2::new(
-                clip_rect.min.x,
-                (clip_rect.max.y - wave_h).max(clip_rect.min.y + TIMELINE_CLIP_HEAD_H),
-            ),
-            clip_rect.max,
+    // Main track clips (`track_index == 0`), rendered on top of `bottomAdsorbRect`.
+    if has_clips {
+        show_timeline_clips_pass(
+            ui,
+            &clips,
+            true,
+            canvas_clip,
+            &stack,
+            origin_x,
+            px_per_sec,
+            waveform_size,
+            state,
+            ui_state,
+            editor_icons,
+            cleartype_text,
+            drag_media,
+            pointer,
+            &mut clip_pass_out,
         );
-        let mut vol_hovered_or_dragged = false;
-        if has_audio_strip
-            && !track_locked
-            && ui_state.trimming_clip.is_none()
-            && wave_rect.height() >= 4.0
-            && clip_rect.width() >= 16.0
-        {
-            let cur_vol_y = wave_rect.min.y + volume_db_to_y(live_clip.volume_db, wave_rect.height());
-            let vol_hit = Rect::from_min_max(
-                Pos2::new(clip_rect.min.x + 6.0, cur_vol_y - 4.0),
-                Pos2::new(clip_rect.max.x - 6.0, cur_vol_y + 4.0),
-            )
-            .intersect(canvas_clip);
-            let is_dragging_this = ui_state.dragging_volume_clip_id == Some(clip.id);
-            let interact_rect = if is_dragging_this && !vol_hit.is_positive() {
-                vis
-            } else {
-                vol_hit
-            };
-            if interact_rect.is_positive() {
-                let vresp = ui.interact(
-                    interact_rect,
-                    egui::Id::NULL.with(("ed_tl_clip_vol", clip.id)),
-                    Sense::click_and_drag(),
-                );
-                let vol_pressed = vresp.is_pointer_button_down_on() || vresp.dragged();
-                if !edge_hovered && (vresp.hovered() || vol_pressed) {
-                    vol_hovered_or_dragged = true;
-                    over_any_clip = true;
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-                }
-                if vol_pressed {
-                    let started = !is_dragging_this;
-                    if let Some(p) = vresp
-                        .interact_pointer_pos()
-                        .or(pointer)
-                    {
-                        let new_db = if vresp.dragged() {
-                            let local_y = (p.y - wave_rect.min.y).clamp(0.0, wave_rect.height());
-                            let raw_db = y_to_volume_db(local_y, wave_rect.height());
-                            let rounded = (raw_db * 10.0).round() / 10.0;
-                            if rounded.abs() < 0.05 { 0.0 } else { rounded }
-                        } else {
-                            live_clip.volume_db
-                        };
-                        live_clip.volume_db = new_db;
-                        volume_update = Some((clip.id, new_db, started, false));
-                        let tip_local_y = (p.y - wave_rect.min.y)
-                            .clamp(-wave_rect.height() * 0.5, wave_rect.height());
-                        let tip_anchor = Pos2::new(
-                            p.x.clamp(vis.min.x, vis.max.x),
-                            wave_rect.min.y + tip_local_y,
-                        );
-                        volume_tooltip = Some((tip_anchor, format_volume_db_tip(new_db)));
-                    }
-                } else if is_dragging_this || vresp.drag_stopped() {
-                    volume_update = Some((clip.id, live_clip.volume_db, false, true));
-                }
-            }
-        }
+    }
 
-        let selected = state.selected_timeline_clip_id == Some(clip.id)
-            || volume_update.is_some_and(|(id, _, _, stopped)| id == clip.id && !stopped);
-        let clip_hovered = pointer_in_clip
-            || edge_hovered
-            || vol_hovered_or_dragged
-            || ui_state.trimming_clip.is_some_and(|(id, _)| id == clip.id);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(vis), |ui| {
-            ui.set_clip_rect(vis);
-            paint_timeline_clip(
-                ui,
-                clip_rect,
-                &live_clip,
-                &asset,
-                px_per_sec,
-                waveform_size,
-                track_muted,
-                vol_hovered_or_dragged,
-                ui_state,
-                cleartype_text,
-            );
-            if track_hidden || track_locked {
-                ui.painter().rect_filled(
-                    clip_rect,
-                    CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
-                );
-            }
-            if selected {
-                ui.painter().rect_stroke(
-                    clip_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(2.0, Color32::WHITE),
-                    StrokeKind::Inside,
-                );
-            }
-            // Hover fade-in / fade-out circular anchors (`MainTimeLineSegmentVideo.qml` L402-436:
-            // `8×8` white ring + `4×4` dark core at bottom-left/right above waveform edge).
-            if clip_hovered && !track_locked && clip_rect.width() >= 24.0 {
-                let anchor_y = (clip_rect.max.y - wave_h.max(12.0)).clamp(clip_rect.min.y + 20.0, clip_rect.max.y - 6.0).round();
-                for ax in [clip_rect.min.x + 5.0, clip_rect.max.x - 5.0] {
-                    let center = Pos2::new(ax.round(), anchor_y);
-                    ui.painter().circle_filled(center, 4.0, Color32::WHITE);
-                    ui.painter().circle_filled(center, 2.0, Color32::from_rgb(0x14, 0x14, 0x14));
-                }
-            }
-        });
+    let TimelineClipPassOut {
+        clicked_clip,
+        over_any_clip,
+        trim_delta,
+        volume_update,
+        volume_tooltip,
+        started_body_drag,
+    } = clip_pass_out;
+
+    if let Some(body_drag) = started_body_drag {
+        if ui_state.dragging_timeline_clip.is_none()
+            && trim_delta.is_none()
+            && volume_update.is_none()
+        {
+            ui_state.dragging_timeline_clip = Some(body_drag);
+        }
     }
 
     if let Some((cid, new_db, started, stopped)) = volume_update {
@@ -8267,6 +8802,44 @@ fn show_main_track_content(
         }
     }
 
+    // Active intra-timeline clip drag cyan insert/snap guides (`MainTimeLineHighlightTipsTrack/Line`).
+    if let Some(drag) = ui_state.dragging_timeline_clip.filter(|d| d.active) {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_clip), |ui| {
+            ui.set_clip_rect(canvas_clip);
+            if let Some((_, insert_line_y, _)) = drag.pending_insert_track {
+                let soft = Color32::from_rgba_unmultiplied(0x00, 0x4D, 0x52, 90);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(canvas_clip.min.x, insert_line_y - 1.0),
+                        Vec2::new(canvas_clip.width(), 3.0),
+                    ),
+                    CornerRadius::ZERO,
+                    soft,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(canvas_clip.min.x, insert_line_y),
+                        Vec2::new(canvas_clip.width(), 1.5),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(0x00, 0x4D, 0x52),
+                );
+            }
+            if let Some(sx) = drag.snap_line_x {
+                if sx >= canvas_clip.min.x && sx <= canvas_clip.max.x {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(sx, canvas_clip.min.y),
+                            Vec2::new(1.5, canvas_clip.height()),
+                        ),
+                        CornerRadius::ZERO,
+                        Color32::from_rgb(0x00, 0x4D, 0x52),
+                    );
+                }
+            }
+        });
+    }
+
     // Drag-over feedback (`MainTimeLineHighlightTipsSegment.qml`, `MainTimeLineHighlightTipsTrack.qml`,
     // `MainTimeLineHighlightTipsLine.qml`, and `MainTimeLineFollowSegments.qml`):
     // - On main/overlay track: full track-height gray bordered drop slot (`#3A3A3A` + `1px #404040`).
@@ -8286,23 +8859,12 @@ fn show_main_track_content(
 
             let ghost_x = match target {
                 TimelineDragTarget::ExistingTrack { track_index: 0, .. } => (p.x - 2.0).round(),
-                _ => (origin_x + (target.start_secs() as f32) * px_per_sec).round(),
-            };
-            let mut ghost_y = (p.y - TIMELINE_DRAG_GHOST_H * 0.5)
-                .max(canvas_clip.min.y + 2.0)
-                .round();
-            if let TimelineDragTarget::InsertOverlayTrack {
-                insert_track_index,
-                insert_line_y,
-                ..
-            } = target
-            {
-                if insert_track_index > stack.overlays.len() {
-                    let max_above_y =
-                        (insert_line_y - TIMELINE_DRAG_GHOST_H - 6.0).max(canvas_clip.min.y + 2.0);
-                    ghost_y = ghost_y.min(max_above_y).round();
+                _ if target.snap_line_x().is_some() => {
+                    (origin_x + (target.start_secs() as f32) * px_per_sec).round()
                 }
-            }
+                _ => (p.x - 2.0).round(),
+            };
+            let ghost_y = (p.y - 36.0).round();
             let ghost = Rect::from_min_size(
                 Pos2::new(ghost_x, ghost_y),
                 Vec2::new(w, TIMELINE_DRAG_GHOST_H),
@@ -8384,6 +8946,48 @@ fn show_main_track_content(
             });
         }
     }
+
+    // Right-edge draggable vertical scrollbar when overlay tracks exceed viewport height (`MainTimeLine.qml`).
+    if stack.max_scroll_y > 0.5 {
+        let vsb_track = Rect::from_min_max(
+            Pos2::new(panel_rect.max.x - 5.0, canvas.header_divider.min.y + 2.0),
+            Pos2::new(panel_rect.max.x - 1.0, (canvas.scrollbar_rect.min.y - 4.0).max(canvas.header_divider.min.y + 26.0)),
+        );
+        let vp_h = (canvas_clip.height()).max(40.0);
+        let ratio = (vp_h / (vp_h + stack.max_scroll_y)).clamp(0.15, 0.92);
+        let thumb_h = (vsb_track.height() * ratio)
+            .max(24.0)
+            .min(vsb_track.height())
+            .round();
+        let travel = (vsb_track.height() - thumb_h).max(1.0);
+        let frac = (ui_state.timeline_scroll_y / stack.max_scroll_y).clamp(0.0, 1.0);
+        let thumb_rect = Rect::from_min_size(
+            Pos2::new(vsb_track.min.x, (vsb_track.min.y + frac * travel).round()),
+            Vec2::new(vsb_track.width(), thumb_h),
+        );
+        let vsb_resp = ui.interact(
+            vsb_track.expand2(Vec2::new(3.0, 0.0)),
+            egui::Id::NULL.with("ed_tl_vscroll"),
+            Sense::click_and_drag(),
+        );
+        if vsb_resp.dragged() {
+            ui_state.timeline_scroll_y = (ui_state.timeline_scroll_y
+                + vsb_resp.drag_delta().y / travel * stack.max_scroll_y)
+                .clamp(0.0, stack.max_scroll_y);
+        } else if vsb_resp.clicked() {
+            if let Some(p) = vsb_resp.interact_pointer_pos() {
+                let f = ((p.y - vsb_track.min.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+                ui_state.timeline_scroll_y = f * stack.max_scroll_y;
+            }
+        }
+        let vsb_col = if vsb_resp.hovered() || vsb_resp.dragged() {
+            Color32::from_rgb(0x7D, 0x7D, 0x7D)
+        } else {
+            Color32::from_rgb(0x46, 0x46, 0x46)
+        };
+        ui.painter().rect_filled(thumb_rect, CornerRadius::same(2), vsb_col);
+    }
+
     (over_any_clip, header_tip)
 }
 
@@ -12060,9 +12664,10 @@ mod tests {
 
         // 0. Empty timeline (1st drag): `50px` main lane (`48px` gray placeholder at `00:00`).
         let empty_st = EditorWorkspaceState::new_project("empty", "C:/Drafts");
-        let stack_empty = compute_timeline_track_stack(panel, &canvas, TIMELINE_EMPTY_MAIN_CLIP_H, 0, 0.0);
+        let stack_empty = compute_timeline_track_stack(panel, &canvas, TIMELINE_EMPTY_MAIN_CLIP_H, 0, 0.0, 0.0);
         assert_eq!(stack_empty.main.lane.height(), 50.0);
         assert_eq!(stack_empty.main_clip_h, 48.0);
+        assert!(stack_empty.bottom_adsorb_rect.is_none());
         match compute_timeline_drag_target(
             Pos2::new(origin_x + 40.0, stack_empty.main.lane.min.y - 30.0),
             origin_x,
@@ -12081,9 +12686,10 @@ mod tests {
         }
 
         // 1. Populated main track (2nd drag): full `74px` gray placeholder aligned top-to-bottom with clip 1 (`2px` seam).
-        let stack0 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 0, 0.0);
+        let stack0 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 0, 0.0, 0.0);
         assert_eq!(stack0.main.lane.height(), 76.0);
         assert_eq!(stack0.main_clip_h, 74.0);
+        assert!(stack0.bottom_adsorb_rect.is_none());
         let main_ptr = Pos2::new(origin_x + 260.0, stack0.main.lane.center().y);
         match compute_timeline_drag_target(main_ptr, origin_x, pps, 20.2, &stack0, &st) {
             TimelineDragTarget::ExistingTrack { track_index, start_secs, placeholder_rect, .. } => {
@@ -12108,13 +12714,15 @@ mod tests {
             other => panic!("expected InsertOverlayTrack above main track, got {other:?}"),
         }
 
-        // 3. After dropping above main track: overlay track 1 (`52px` lane, `50px` clip) stacks `2px` above main.
+        // 3. After dropping above main track: overlay track 1 (`52px` lane, `50px` clip, 5 header icons)
+        //    stacks `2px` above main.
         st.add_media_to_timeline_on_track(mid, 0.0, 1.0, 1, 0.0, true, "21:40:02".into());
-        let stack1 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 1, 0.0);
+        let stack1 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 1, 0.0, 0.0);
         assert_eq!(stack1.overlays.len(), 1);
         let ov1 = stack1.overlays[0];
         assert_eq!(ov1.lane.height(), 52.0);
         assert_eq!(ov1.clip_h, 50.0);
+        assert_eq!(ov1.header_icons.len(), 5);
         assert_eq!(ov1.lane.max.y + TIMELINE_TRACK_GAP, stack1.main.lane.min.y);
 
         // Dragging over existing clip on overlay track 1 inserts overlay track 2 above it, while
@@ -12132,5 +12740,51 @@ mod tests {
             }
             other => panic!("expected ExistingTrack(1) in free overlay space, got {other:?}"),
         }
+
+        // 4. CapCut 10.0 `bottomAdsorbRect` (`MainTimeLine.qml:1172-1193`, pixel-verified `frame_038/052/058`):
+        //    at CapCut's ~272px timeline height (`vp_h ≈ 205px`), adding Overlay Track 2 pushes the natural
+        //    Main Track bottom past `vp_bot`, pinning Main Track to the bottom with an `8px` top apron
+        //    and clipping Track 1 behind `bottomAdsorbRect`; scrolling down (`scroll_y = 55`) seamlessly
+        //    releases `bottomAdsorbRect` so all 3 tracks glide up together.
+        let capcut_panel = Rect::from_min_size(Pos2::new(0.0, 368.0), Vec2::new(854.0, 274.0));
+        let capcut_tb = Rect::from_min_size(
+            capcut_panel.min,
+            Vec2::new(capcut_panel.width(), EditorLayoutMetrics::TIMELINE_TOOLBAR_HEIGHT),
+        );
+        let capcut_canvas = compute_timeline_canvas_layout_ex(capcut_panel, capcut_tb, 0.0, false, true);
+        let adsorbed = compute_timeline_track_stack(
+            capcut_panel,
+            &capcut_canvas,
+            TrackHeightMode::Default.clip_height_px(),
+            2,
+            0.0,
+            0.0,
+        );
+        let adsorb_rect = adsorbed
+            .bottom_adsorb_rect
+            .expect("2 overlay tracks in ~205px viewport must activate bottomAdsorbRect");
+        assert_eq!(adsorb_rect.min.y, adsorbed.main.lane.min.y - TIMELINE_BOTTOM_ADSORB_APRON);
+        assert_eq!(adsorbed.overlay_clip_max_y, adsorb_rect.min.y);
+        assert!(adsorbed.max_scroll_y > 60.0);
+        // Track 1 peeks above `bottomAdsorbRect` while its bottom is clipped behind the dock.
+        assert!(adsorbed.overlays[0].lane.min.y < adsorb_rect.min.y);
+        assert!(adsorbed.overlays[0].lane.max.y > adsorb_rect.min.y);
+
+        let scrolled = compute_timeline_track_stack(
+            capcut_panel,
+            &capcut_canvas,
+            TrackHeightMode::Default.clip_height_px(),
+            2,
+            0.0,
+            55.0,
+        );
+        assert!(
+            scrolled.bottom_adsorb_rect.is_none(),
+            "scrolling down past natural Main Track bottom releases bottomAdsorbRect"
+        );
+        assert_eq!(
+            scrolled.overlays[0].lane.max.y + TIMELINE_TRACK_GAP,
+            scrolled.main.lane.min.y
+        );
     }
 }
