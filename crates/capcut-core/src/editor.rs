@@ -1245,6 +1245,125 @@ impl EditorWorkspaceState {
         true
     }
 
+    /// Moves an existing Timeline clip to `(new_track_index, new_start_secs)` during intra-timeline
+    /// dragging (matching CapCut's live drag on overlay tracks and main track).
+    /// When `insert_new_track` is true on `new_track_index >= 1`, shifts tracks `>= new_track_index`
+    /// upward by one lane so the clip lands cleanly on a brand-new overlay track.
+    pub fn move_timeline_clip(
+        &mut self,
+        clip_id: u64,
+        new_track_index: usize,
+        new_start_secs: f64,
+        insert_new_track: bool,
+    ) -> bool {
+        let Some(idx) = self.timeline_clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let old_track = self.timeline_clips[idx].track_index;
+        if self.is_track_locked(old_track) || (!insert_new_track && self.is_track_locked(new_track_index)) {
+            return false;
+        }
+        let dur = self.timeline_clips[idx].duration_secs();
+        let target_start = new_start_secs.max(0.0);
+
+        if insert_new_track && new_track_index > 0 {
+            for c in &mut self.timeline_clips {
+                if c.id != clip_id && c.track_index >= new_track_index {
+                    c.track_index += 1;
+                }
+            }
+            let hdr_idx = new_track_index - 1;
+            if hdr_idx <= self.overlay_tracks.len() {
+                self.overlay_tracks
+                    .insert(hdr_idx, OverlayTrackHeaderState::default());
+            } else {
+                self.overlay_tracks
+                    .resize(new_track_index, OverlayTrackHeaderState::default());
+            }
+            if let Some(c) = self.timeline_clips.iter_mut().find(|c| c.id == clip_id) {
+                c.track_index = new_track_index;
+                c.start_secs = target_start;
+            }
+            if old_track == 0 && self.timeline.main_track_magnet {
+                self.compact_main_track();
+            }
+            self.sync_overlay_tracks();
+            return true;
+        }
+
+        if new_track_index > 0 {
+            if self.has_overlap_on_track(new_track_index, target_start, dur, Some(clip_id)) {
+                return false;
+            }
+            if self.overlay_tracks.len() < new_track_index {
+                self.overlay_tracks
+                    .resize(new_track_index, OverlayTrackHeaderState::default());
+            }
+            if let Some(c) = self.timeline_clips.iter_mut().find(|c| c.id == clip_id) {
+                c.track_index = new_track_index;
+                c.start_secs = target_start;
+            }
+            if old_track == 0 && self.timeline.main_track_magnet {
+                self.compact_main_track();
+            }
+            self.sync_overlay_tracks();
+            return true;
+        }
+
+        // Moving onto main track (`track_index == 0`).
+        if self.timeline.main_track_magnet {
+            if let Some(c) = self.timeline_clips.iter_mut().find(|c| c.id == clip_id) {
+                c.track_index = 0;
+                c.start_secs = target_start;
+            }
+            // Re-sort main track clips by dragged target center/start and re-compact seamlessly.
+            let mut main_clips: Vec<TimelineClip> = Vec::new();
+            let mut other_clips: Vec<TimelineClip> = Vec::new();
+            for c in self.timeline_clips.drain(..) {
+                if c.track_index == 0 {
+                    main_clips.push(c);
+                } else {
+                    other_clips.push(c);
+                }
+            }
+            main_clips.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+            let mut cursor = 0.0;
+            for c in &mut main_clips {
+                c.start_secs = cursor;
+                cursor = c.end_secs();
+            }
+            self.timeline_clips = main_clips;
+            self.timeline_clips.extend(other_clips);
+            return true;
+        }
+
+        if self.has_overlap_on_track(0, target_start, dur, Some(clip_id)) {
+            return false;
+        }
+        if let Some(c) = self.timeline_clips.iter_mut().find(|c| c.id == clip_id) {
+            c.track_index = 0;
+            c.start_secs = target_start;
+        }
+        true
+    }
+
+    fn compact_main_track(&mut self) {
+        let mut cursor = 0.0;
+        for c in self.timeline_clips.iter_mut().filter(|c| c.track_index == 0) {
+            c.start_secs = cursor;
+            cursor = c.end_secs();
+        }
+    }
+
+    /// Collapses empty overlay tracks and clamps the playhead after an intra-timeline clip drag ends.
+    pub fn finish_clip_move_cleanup(&mut self) {
+        self.compact_empty_overlay_tracks();
+        let total = self.timeline_duration_secs();
+        if self.timeline_playhead_secs > total {
+            self.timeline_playhead_secs = total;
+        }
+    }
+
     /// Undoes the last Timeline edit (`Ctrl+Z`).
     pub fn undo_timeline(&mut self) -> bool {
         let Some(prev) = self.timeline_undo_stack.pop() else {
@@ -1628,5 +1747,20 @@ mod tests {
         assert!(state.undo_timeline());
         assert_eq!(state.overlay_track_count(), 1);
         assert_eq!(state.timeline_clips.len(), 2);
+
+        // Moving an existing overlay clip horizontally updates its start_secs cleanly without shifting main track.
+        assert!(state.move_timeline_clip(ov_id, 1, 13.0, false));
+        let moved = state.timeline_clips.iter().find(|c| c.id == ov_id).unwrap();
+        assert_eq!(moved.track_index, 1);
+        assert!((moved.start_secs - 13.0).abs() < 1e-6);
+        assert!((state.timeline_duration_secs() - 23.0).abs() < 1e-6);
+        assert!((state.main_track_duration_secs() - 20.0).abs() < 1e-6);
+
+        // Dragging it back to 0.0s works cleanly.
+        assert!(state.move_timeline_clip(ov_id, 1, 0.0, false));
+        state.finish_clip_move_cleanup();
+        let back = state.timeline_clips.iter().find(|c| c.id == ov_id).unwrap();
+        assert!((back.start_secs - 0.0).abs() < 1e-6);
+        assert_eq!(state.overlay_track_count(), 1);
     }
 }
