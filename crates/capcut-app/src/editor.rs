@@ -8000,12 +8000,14 @@ fn paint_timeline_clip(
                 while dx < dx_end {
                     let t0 = clip.trim_in_secs + f64::from(dx / px_per_sec.max(0.01));
                     let t1 = clip.trim_in_secs + f64::from((dx + 2.0) / px_per_sec.max(0.01));
-                    let f0 = (t0 / dur_src).clamp(0.0, 0.9999);
-                    let f1 = (t1 / dur_src).clamp(f0, 0.9999);
+                    let f0 = (t0 / dur_src).clamp(0.0, 0.999999);
+                    let f1 = (t1 / dur_src).clamp(f0, 1.0);
                     let pi0 = ((f0 * peaks.len() as f64).floor() as usize).min(peaks.len() - 1);
-                    let pi1 = ((f1 * peaks.len() as f64).floor() as usize).clamp(pi0, peaks.len() - 1);
+                    let pi_end = ((f1 * peaks.len() as f64).floor() as usize)
+                        .max(pi0 + 1)
+                        .min(peaks.len());
                     let mut raw_peak = peaks[pi0];
-                    for &p in &peaks[(pi0 + 1)..=pi1] {
+                    for &p in &peaks[(pi0 + 1)..pi_end] {
                         if p > raw_peak {
                             raw_peak = p;
                         }

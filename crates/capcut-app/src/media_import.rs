@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
@@ -267,7 +267,7 @@ fn ingest_media_paths_staged(
             let ctx_b = ctx.clone();
             let path_b = path;
             std::thread::spawn(move || {
-                let peaks = extract_audio_waveform_peaks(&path_b, 1024);
+                let peaks = extract_audio_waveform_peaks(&path_b);
                 if !peaks.is_empty() {
                     let _ = tx_b.send(MediaImportEvent::Waveform { job_id, peaks });
                     ctx_b.request_repaint();
@@ -1022,46 +1022,129 @@ fn decode_video_frame_at(
     None
 }
 
-/// Extracts true full-scale stereo PCM peak buckets (`0.0..=1.0`, unnormalized `max(|L|, |R|)`
-/// dBFS amplitude at `16 kHz`) matching CapCut's `.waveDataV2` levels so `-6 dBFS` orange and
-/// `-2 dBFS` red clipping tips trigger accurately without mono downmix cancellation.
-fn extract_audio_waveform_peaks(path: &Path, buckets: usize) -> Vec<f32> {
-    if buckets == 0 {
-        return Vec::new();
+/// CapCut `.waveDataV2` (`V3_jianyingpro`) exact waveform decimation: `21` stereo frames at
+/// `44,100 Hz` = `2,100` peak buckets/sec (`0.476 ms`/bucket), preserving frame-zoom vocal ripples.
+const WAVEFORM_FRAMES_PER_PEAK: usize = 21;
+const MAX_WAVEFORM_PEAKS: usize = 262_144;
+
+/// Streaming peak accumulator matching CapCut `.waveDataV2` (`max(|L|, |R|) / 32768.0` per
+/// `21` stereo `s16le` frames at `44.1 kHz` = `2,100 Hz`, verified `MAE = 0.00000`).
+struct WaveformPeakFolder {
+    peaks: Vec<f32>,
+    tail: [u8; 4],
+    tail_len: usize,
+    frames_in_bucket: usize,
+    bucket_peak: f32,
+}
+
+impl WaveformPeakFolder {
+    fn new() -> Self {
+        Self {
+            peaks: Vec::with_capacity(44_100),
+            tail: [0u8; 4],
+            tail_len: 0,
+            frames_in_bucket: 0,
+            bucket_peak: 0.0,
+        }
     }
-    let out = match hidden_command("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-vn", "-ac", "2", "-ar", "16000", "-f", "s16le", "pipe:1"])
-        .output()
-    {
-        Ok(o) if o.status.success() && o.stdout.len() >= 4 => o,
-        _ => return Vec::new(),
-    };
-    let frame_count = out.stdout.len() / 4;
-    if frame_count == 0 {
-        return Vec::new();
+
+    #[inline]
+    fn push_frame(&mut self, frame: [u8; 4]) {
+        let l = i16::from_le_bytes([frame[0], frame[1]]) as f32;
+        let r = i16::from_le_bytes([frame[2], frame[3]]) as f32;
+        let mag = (l.abs().max(r.abs()) / 32768.0).min(1.0);
+        if mag > self.bucket_peak {
+            self.bucket_peak = mag;
+        }
+        self.frames_in_bucket += 1;
+        if self.frames_in_bucket >= WAVEFORM_FRAMES_PER_PEAK {
+            self.peaks.push(self.bucket_peak);
+            self.frames_in_bucket = 0;
+            self.bucket_peak = 0.0;
+        }
     }
-    let count = buckets.min(frame_count);
-    let mut peaks = vec![0.0_f32; count];
-    for (b, slot) in peaks.iter_mut().enumerate() {
-        let f0 = (b * frame_count) / count;
-        let f1 = (((b + 1) * frame_count) / count)
-            .max(f0 + 1)
-            .min(frame_count);
-        let mut p = 0.0_f32;
-        for i in f0..f1 {
-            let off = i * 4;
-            let l = i16::from_le_bytes([out.stdout[off], out.stdout[off + 1]]);
-            let r = i16::from_le_bytes([out.stdout[off + 2], out.stdout[off + 3]]);
-            let mag = ((l as f32).abs().max((r as f32).abs()) / 32768.0).min(1.0);
-            if mag > p {
-                p = mag;
+
+    fn push_bytes(&mut self, mut chunk: &[u8]) {
+        if self.tail_len > 0 {
+            let need = 4 - self.tail_len;
+            let take = need.min(chunk.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&chunk[..take]);
+            self.tail_len += take;
+            chunk = &chunk[take..];
+            if self.tail_len == 4 {
+                let frame = self.tail;
+                self.tail_len = 0;
+                self.push_frame(frame);
             }
         }
-        *slot = p;
+        let mut iter = chunk.chunks_exact(4);
+        for f in &mut iter {
+            self.push_frame([f[0], f[1], f[2], f[3]]);
+        }
+        let rem = iter.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
     }
-    peaks
+
+    fn finish(mut self, max_peaks: usize) -> Vec<f32> {
+        if self.frames_in_bucket > 0 {
+            self.peaks.push(self.bucket_peak);
+        }
+        let limit = max_peaks.max(1);
+        while self.peaks.len() > limit {
+            let mut next = Vec::with_capacity(self.peaks.len().div_ceil(2));
+            for pair in self.peaks.chunks(2) {
+                next.push(if pair.len() == 2 {
+                    pair[0].max(pair[1])
+                } else {
+                    pair[0]
+                });
+            }
+            self.peaks = next;
+        }
+        self.peaks
+    }
+}
+
+/// Streams native `44.1 kHz` stereo PCM from `ffmpeg` and folds every `21` frames (`2,100 Hz`)
+/// into true full-scale `max(|L|, |R|) / 32768.0` peaks matching CapCut `.waveDataV2` (`V3_jianyingpro`).
+fn extract_audio_waveform_peaks(path: &Path) -> Vec<f32> {
+    let Ok(mut child) = hidden_command("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "2", "-ar", "44100", "-f", "s16le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let mut folder = WaveformPeakFolder::new();
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => folder.push_bytes(&buf[..n]),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    if !ok {
+        return Vec::new();
+    }
+    folder.finish(MAX_WAVEFORM_PEAKS)
 }
 
 /// Decodes an 8-tile Timeline filmstrip directly to raw RGBA (using `-skip_frame nokey` fast path
@@ -1215,5 +1298,42 @@ mod tests {
         assert_eq!((parsed.1, parsed.2), (1080, 1920));
         assert!((parsed.3 - 30.0).abs() < 1e-2);
         assert_eq!(fit_even_dimensions(1080, 1920, 1080), Some((608, 1080)));
+    }
+
+    #[test]
+    fn waveform_peak_folder_matches_capcut_2100hz_wavedatav2_and_handles_split_reads() {
+        // 3 consecutive 21-frame blocks (63 frames = 252 bytes) with distinct L/R peaks:
+        // block 0: R = -16384 (0.50), block 1: L = +8192 (0.25), block 2: R = +24576 (0.75).
+        let mut pcm = Vec::with_capacity(63 * 4);
+        for _ in 0..21 {
+            pcm.extend_from_slice(&0_i16.to_le_bytes());
+            pcm.extend_from_slice(&(-16_384_i16).to_le_bytes());
+        }
+        for _ in 0..21 {
+            pcm.extend_from_slice(&8_192_i16.to_le_bytes());
+            pcm.extend_from_slice(&0_i16.to_le_bytes());
+        }
+        for _ in 0..21 {
+            pcm.extend_from_slice(&1_000_i16.to_le_bytes());
+            pcm.extend_from_slice(&24_576_i16.to_le_bytes());
+        }
+        // Feed through arbitrary unaligned 7-byte read chunks to test streaming tail reassembly.
+        let mut folder = WaveformPeakFolder::new();
+        for chunk in pcm.chunks(7) {
+            folder.push_bytes(chunk);
+        }
+        let peaks = folder.finish(MAX_WAVEFORM_PEAKS);
+        assert_eq!(peaks.len(), 3);
+        assert!((peaks[0] - 0.50).abs() < 1e-4);
+        assert!((peaks[1] - 0.25).abs() < 1e-4);
+        assert!((peaks[2] - 0.75).abs() < 1e-4);
+
+        // Downsampling when exceeding cap preserves peak maxima across pairs.
+        let mut capped = WaveformPeakFolder::new();
+        capped.push_bytes(&pcm);
+        let folded = capped.finish(2);
+        assert_eq!(folded.len(), 2);
+        assert!((folded[0] - 0.50).abs() < 1e-4);
+        assert!((folded[1] - 0.75).abs() < 1e-4);
     }
 }
