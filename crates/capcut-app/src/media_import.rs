@@ -1022,9 +1022,9 @@ fn decode_video_frame_at(
     None
 }
 
-/// Extracts true full-scale mono PCM peak buckets (`0.0..=1.0`, unnormalized dBFS amplitude)
-/// for Timeline clip audio waveforms so CapCut-style `-6 dBFS` orange and `-2 dBFS` red clipping
-/// tips trigger strictly from real signal levels and silent intros remain flat.
+/// Extracts true full-scale stereo PCM peak buckets (`0.0..=1.0`, unnormalized `max(|L|, |R|)`
+/// dBFS amplitude at `16 kHz`) matching CapCut's `.waveDataV2` levels so `-6 dBFS` orange and
+/// `-2 dBFS` red clipping tips trigger accurately without mono downmix cancellation.
 fn extract_audio_waveform_peaks(path: &Path, buckets: usize) -> Vec<f32> {
     if buckets == 0 {
         return Vec::new();
@@ -1032,27 +1032,29 @@ fn extract_audio_waveform_peaks(path: &Path, buckets: usize) -> Vec<f32> {
     let out = match hidden_command("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
+        .args(["-vn", "-ac", "2", "-ar", "16000", "-f", "s16le", "pipe:1"])
         .output()
     {
         Ok(o) if o.status.success() && o.stdout.len() >= 4 => o,
         _ => return Vec::new(),
     };
-    let sample_count = out.stdout.len() / 2;
-    if sample_count == 0 {
+    let frame_count = out.stdout.len() / 4;
+    if frame_count == 0 {
         return Vec::new();
     }
-    let count = buckets.min(sample_count);
+    let count = buckets.min(frame_count);
     let mut peaks = vec![0.0_f32; count];
     for (b, slot) in peaks.iter_mut().enumerate() {
-        let s0 = (b * sample_count) / count;
-        let s1 = (((b + 1) * sample_count) / count)
-            .max(s0 + 1)
-            .min(sample_count);
+        let f0 = (b * frame_count) / count;
+        let f1 = (((b + 1) * frame_count) / count)
+            .max(f0 + 1)
+            .min(frame_count);
         let mut p = 0.0_f32;
-        for i in s0..s1 {
-            let v = i16::from_le_bytes([out.stdout[i * 2], out.stdout[i * 2 + 1]]);
-            let mag = (v as f32 / 32768.0).abs().min(1.0);
+        for i in f0..f1 {
+            let off = i * 4;
+            let l = i16::from_le_bytes([out.stdout[off], out.stdout[off + 1]]);
+            let r = i16::from_le_bytes([out.stdout[off + 2], out.stdout[off + 3]]);
+            let mag = ((l as f32).abs().max((r as f32).abs()) / 32768.0).min(1.0);
             if mag > p {
                 p = mag;
             }

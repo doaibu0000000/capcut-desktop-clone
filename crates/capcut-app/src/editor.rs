@@ -7814,8 +7814,9 @@ fn compute_waveform_bar_zones(amp: f32, strip_h: f32) -> (f32, f32, f32) {
     if h < 4.0 {
         return (total_px, 0.0, 0.0);
     }
-    // On CapCut's default `16px` strip: `14px` teal (`#00777E`), `1px` orange (`#F08A34`), `1px` red (`#EA3223`).
-    let red_band = (h / 16.0).round().max(1.0);
+    // Exact CapCut `VECreator.dll` `0x181ebc862–0x181ebc937` `[-50..-6] : [-6..-2] : [-2..+2]` (`44 : 4 : 4`)
+    // pixel bands: on `16px` strip -> `14px` teal (`#00777E`), `1px` orange (`#F08A34`), `1px` red (`#EA3223`).
+    let red_band = (h * (4.0 / MAX_SPAN)).round().max(1.0);
     let teal_cap = (h * TEAL_FRAC).round().clamp(1.0, (h - red_band - 1.0).max(1.0));
     let orange_cap = (h - red_band).max(teal_cap);
 
@@ -7823,6 +7824,21 @@ fn compute_waveform_bar_zones(amp: f32, strip_h: f32) -> (f32, f32, f32) {
     let orange_px = (total_px - teal_px).clamp(0.0, (orange_cap - teal_cap).max(0.0));
     let red_px = (total_px - teal_px - orange_px).max(0.0);
     (teal_px, orange_px, red_px)
+}
+
+/// Appends one unfeathered pixel-aligned solid quad into `mesh` (matching CapCut's `QSGSoundWaveNode`
+/// GPU geometry). Required for `1×1` px orange (`#F08A34`) and red (`#EA3223`) waveform peak tips
+/// because `epaint`'s feathered `rect_filled` shrinks `1×1` rects inward by `0.5px` on all 4 sides,
+/// collapsing their inner quad to zero area and causing 0 pixels to rasterize on the GPU.
+#[inline]
+fn push_crisp_quad(mesh: &mut egui::Mesh, rect: Rect, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), color);
+    mesh.colored_vertex(rect.right_top(), color);
+    mesh.colored_vertex(rect.right_bottom(), color);
+    mesh.colored_vertex(rect.left_bottom(), color);
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
 }
 
 /// Paints one Timeline video clip block (`MainTimeLineSegmentVideo.qml`): `#13595E` `17px` title bar
@@ -7975,11 +7991,12 @@ fn paint_timeline_clip(
                     WAVE_BAR_CLIP_RED.b(),
                     bar_alpha,
                 );
-                let strip_h = wave.height().floor().max(1.0);
                 let base_y = wave.max.y.round();
+                let strip_h = (base_y - wave.min.y.round()).max(1.0);
                 let start_step = (((vis_wave.min.x - wave.min.x - 1.0) / 2.0).floor().max(0.0)) as u32;
                 let mut dx = 1.0 + (start_step as f32) * 2.0;
                 let dx_end = (vis_wave.max.x - wave.min.x).min(wave.width() - 1.0);
+                let mut wave_mesh = egui::Mesh::default();
                 while dx < dx_end {
                     let t0 = clip.trim_in_secs + f64::from(dx / px_per_sec.max(0.01));
                     let t1 = clip.trim_in_secs + f64::from((dx + 2.0) / px_per_sec.max(0.01));
@@ -7997,31 +8014,34 @@ fn paint_timeline_clip(
                     let x = (wave.min.x + dx).round();
                     if teal_h >= 1.0 {
                         let y_top = base_y - teal_h;
-                        wpainter.rect_filled(
+                        push_crisp_quad(
+                            &mut wave_mesh,
                             Rect::from_min_max(Pos2::new(x, y_top), Pos2::new(x + 1.0, base_y)),
-                            CornerRadius::ZERO,
                             teal_col,
                         );
                     }
                     if orange_h >= 1.0 {
                         let y_bot = base_y - teal_h;
                         let y_top = y_bot - orange_h;
-                        wpainter.rect_filled(
+                        push_crisp_quad(
+                            &mut wave_mesh,
                             Rect::from_min_max(Pos2::new(x, y_top), Pos2::new(x + 1.0, y_bot)),
-                            CornerRadius::ZERO,
                             warn_col,
                         );
                     }
                     if red_h >= 1.0 {
                         let y_bot = base_y - teal_h - orange_h;
                         let y_top = y_bot - red_h;
-                        wpainter.rect_filled(
+                        push_crisp_quad(
+                            &mut wave_mesh,
                             Rect::from_min_max(Pos2::new(x, y_top), Pos2::new(x + 1.0, y_bot)),
-                            CornerRadius::ZERO,
                             clip_col,
                         );
                     }
                     dx += 2.0;
+                }
+                if !wave_mesh.is_empty() {
+                    wpainter.add(egui::Shape::mesh(wave_mesh));
                 }
             }
             if asset.kind != MediaAssetKind::Photo {
@@ -10598,7 +10618,7 @@ mod tests {
             compute_main_track_layout(panel, &exp, TrackHeightMode::Tall.clip_height_px(), 0.0).lane.height(),
             102.0
         );
-        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, 17.0), 15.0);
+        assert_eq!(AudioWaveformSize::Pct30.waveform_height_px(74.0, 17.0), 16.0);
         assert_eq!(AudioWaveformSize::Pct60.waveform_height_px(74.0, 17.0), 34.0);
         assert_eq!(AudioWaveformSize::Pct100.waveform_height_px(74.0, 17.0), 57.0);
 
@@ -11052,5 +11072,15 @@ mod tests {
         assert_eq!(compute_waveform_bar_zones(0.71, 16.0), (14.0, 1.0, 0.0));
         // Overdriven `+20 dB` (`amp >= 1.0`) -> `14px` teal + `1px` orange + `1px` red clip cap!
         assert_eq!(compute_waveform_bar_zones(2.5, 16.0), (14.0, 1.0, 1.0));
+        // Taller strip (`57px`, `100%` preset) preserves exact `44 : 4 : 4` dB zone ratio:
+        assert_eq!(compute_waveform_bar_zones(2.5, 57.0), (48.0, 5.0, 4.0));
+        // Unfeathered crisp mesh quads preserve exact `1×1` orange/red caps with full area (never collapsed).
+        let mut mesh = egui::Mesh::default();
+        push_crisp_quad(&mut mesh, Rect::from_min_max(Pos2::new(10.0, 1.0), Pos2::new(11.0, 2.0)), WAVE_BAR_WARN_ORANGE);
+        push_crisp_quad(&mut mesh, Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(11.0, 1.0)), WAVE_BAR_CLIP_RED);
+        assert_eq!(mesh.vertices.len(), 8);
+        assert_eq!(mesh.indices.len(), 12);
+        assert_eq!(mesh.vertices[0].color, WAVE_BAR_WARN_ORANGE);
+        assert_eq!(mesh.vertices[4].color, WAVE_BAR_CLIP_RED);
     }
 }
