@@ -487,11 +487,14 @@ pub const VOLUME_DB_MIN: f32 = -60.0;
 /// Maximum Timeline clip audio volume in dB (`MainTimeLineSegmentVideo.qml` L1601: `volumeUp: 20`).
 pub const VOLUME_DB_MAX: f32 = 20.0;
 
-/// A placed clip segment on the Timeline main video track (`MainTimeLineSegmentVideo.qml`).
+/// A placed clip segment on the Timeline (`0` = main video track, `1..` = overlay video tracks
+/// stacked upward above the main track matching `MainTimeLineVideoTrack.qml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineClip {
     pub id: u64,
     pub media_id: u64,
+    /// Video track index (`0` = main track at bottom, `1, 2, ...` = overlay tracks stacked upward).
+    pub track_index: usize,
     pub start_secs: f64,
     pub trim_in_secs: f64,
     pub trim_out_secs: f64,
@@ -609,6 +612,14 @@ pub struct MainTrackHeaderState {
     pub waveform_size: AudioWaveformSize,
 }
 
+/// Toggle states for an overlay video track (`track_index >= 1`, `MainTimeLineVideoTrack.qml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayTrackHeaderState {
+    pub locked: bool,
+    pub hidden: bool,
+    pub muted: bool,
+}
+
 /// Top-level tabs in the Video Clip Inspector (`DraftInspectorVideo.qml`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VideoInspectorTab {
@@ -684,6 +695,8 @@ pub struct EditorWorkspaceState {
     pub selected_timeline_clip_id: Option<u64>,
     pub timeline_playhead_secs: f64,
     pub main_track: MainTrackHeaderState,
+    /// Header toggle states for overlay video tracks (`index 0` = `track_index 1`, stacked upward).
+    pub overlay_tracks: Vec<OverlayTrackHeaderState>,
     pub video_inspector_tab: VideoInspectorTab,
     pub video_sub_tab: VideoBasicSubTab,
     pub project_inspector_tab: ProjectInspectorTab,
@@ -724,6 +737,7 @@ impl EditorWorkspaceState {
             selected_timeline_clip_id: None,
             timeline_playhead_secs: 0.0,
             main_track: MainTrackHeaderState::default(),
+            overlay_tracks: Vec::new(),
             video_inspector_tab: VideoInspectorTab::Video,
             video_sub_tab: VideoBasicSubTab::Basic,
             project_inspector_tab: ProjectInspectorTab::Project,
@@ -817,7 +831,7 @@ impl EditorWorkspaceState {
         self.timeline_clips.iter().any(|c| c.media_id == media_id)
     }
 
-    /// Total duration of all clips on the Timeline main track.
+    /// Total duration across all Timeline tracks (main + overlay).
     #[must_use]
     pub fn timeline_duration_secs(&self) -> f64 {
         self.timeline_clips
@@ -826,13 +840,172 @@ impl EditorWorkspaceState {
             .fold(0.0_f64, f64::max)
     }
 
-    /// Adds an imported media asset onto the Timeline main track (matching CapCut drag-drop & `+`),
+    /// Total duration of the main video track (`track_index == 0`).
+    #[must_use]
+    pub fn main_track_duration_secs(&self) -> f64 {
+        self.timeline_clips
+            .iter()
+            .filter(|c| c.track_index == 0)
+            .map(TimelineClip::end_secs)
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Number of overlay video tracks currently present above the main track (`0` when only main exists).
+    #[must_use]
+    pub fn overlay_track_count(&self) -> usize {
+        let max_clip_track = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.track_index)
+            .max()
+            .unwrap_or(0);
+        max_clip_track.max(self.overlay_tracks.len())
+    }
+
+    #[must_use]
+    pub fn is_track_locked(&self, track_index: usize) -> bool {
+        if track_index == 0 {
+            self.main_track.locked
+        } else {
+            self.overlay_tracks
+                .get(track_index - 1)
+                .is_some_and(|t| t.locked)
+        }
+    }
+
+    #[must_use]
+    pub fn is_track_hidden(&self, track_index: usize) -> bool {
+        if track_index == 0 {
+            self.main_track.hidden
+        } else {
+            self.overlay_tracks
+                .get(track_index - 1)
+                .is_some_and(|t| t.hidden)
+        }
+    }
+
+    #[must_use]
+    pub fn is_track_muted(&self, track_index: usize) -> bool {
+        if track_index == 0 {
+            self.main_track.muted
+        } else {
+            self.overlay_tracks
+                .get(track_index - 1)
+                .is_some_and(|t| t.muted)
+        }
+    }
+
+    pub fn toggle_track_locked(&mut self, track_index: usize) {
+        if track_index == 0 {
+            self.main_track.locked = !self.main_track.locked;
+        } else if let Some(t) = self.overlay_tracks.get_mut(track_index - 1) {
+            t.locked = !t.locked;
+        }
+    }
+
+    pub fn toggle_track_hidden(&mut self, track_index: usize) {
+        if track_index == 0 {
+            self.main_track.hidden = !self.main_track.hidden;
+        } else if let Some(t) = self.overlay_tracks.get_mut(track_index - 1) {
+            t.hidden = !t.hidden;
+        }
+    }
+
+    pub fn toggle_track_muted(&mut self, track_index: usize) {
+        if track_index == 0 {
+            self.main_track.muted = !self.main_track.muted;
+        } else if let Some(t) = self.overlay_tracks.get_mut(track_index - 1) {
+            t.muted = !t.muted;
+        }
+    }
+
+    /// Returns whether `[start_secs, start_secs + duration_secs)` overlaps any existing clip on `track_index`.
+    #[must_use]
+    pub fn has_overlap_on_track(
+        &self,
+        track_index: usize,
+        start_secs: f64,
+        duration_secs: f64,
+        ignore_clip_id: Option<u64>,
+    ) -> bool {
+        let end_secs = start_secs + duration_secs.max(0.05);
+        self.timeline_clips.iter().any(|c| {
+            c.track_index == track_index
+                && Some(c.id) != ignore_clip_id
+                && c.start_secs < end_secs - 1e-4
+                && c.end_secs() > start_secs + 1e-4
+        })
+    }
+
+    fn sync_overlay_tracks(&mut self) {
+        let max_track = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.track_index)
+            .max()
+            .unwrap_or(0);
+        if self.overlay_tracks.len() < max_track {
+            self.overlay_tracks
+                .resize(max_track, OverlayTrackHeaderState::default());
+        } else {
+            self.overlay_tracks.truncate(max_track);
+        }
+    }
+
+    fn compact_empty_overlay_tracks(&mut self) {
+        let max_track = self
+            .timeline_clips
+            .iter()
+            .map(|c| c.track_index)
+            .max()
+            .unwrap_or(0);
+        let mut t = 1;
+        let mut limit = max_track;
+        while t <= limit {
+            let has_any = self.timeline_clips.iter().any(|c| c.track_index == t);
+            if !has_any {
+                for c in &mut self.timeline_clips {
+                    if c.track_index > t {
+                        c.track_index -= 1;
+                    }
+                }
+                if t - 1 < self.overlay_tracks.len() {
+                    self.overlay_tracks.remove(t - 1);
+                }
+                limit -= 1;
+            } else {
+                t += 1;
+            }
+        }
+        self.sync_overlay_tracks();
+    }
+
+    /// Adds an imported media asset onto the Timeline main track (matching CapCut `+` button & main-track drop),
     /// selects the newly placed clip, deselects the Media bin card, and records an Undo snapshot.
     pub fn add_media_to_timeline(
         &mut self,
         media_id: u64,
         in_ratio: f32,
         out_ratio: f32,
+        saved_hms: String,
+    ) -> Option<u64> {
+        let start = self.main_track_duration_secs();
+        self.add_media_to_timeline_on_track(media_id, in_ratio, out_ratio, 0, start, false, saved_hms)
+    }
+
+    /// Adds an imported media asset onto either the main track (`track_index == 0`) or an overlay
+    /// video track above it (`track_index >= 1`). When `insert_new_track` is true on `track_index >= 1`,
+    /// existing tracks at or above `track_index` shift upward by one lane (matching CapCut's cyan
+    /// horizontal track-insertion line `MainTimeLineHighlightTipsTrack.qml`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_media_to_timeline_on_track(
+        &mut self,
+        media_id: u64,
+        in_ratio: f32,
+        out_ratio: f32,
+        track_index: usize,
+        start_secs: f64,
+        insert_new_track: bool,
         saved_hms: String,
     ) -> Option<u64> {
         let asset = self.media_by_id(media_id)?.clone();
@@ -846,20 +1019,54 @@ impl EditorWorkspaceState {
         self.timeline_redo_stack.clear();
 
         let was_empty = self.timeline_clips.is_empty();
-        let start_secs = self.timeline_duration_secs();
+        let effective_track = if was_empty { 0 } else { track_index };
+
+        if effective_track > 0 {
+            if insert_new_track {
+                for c in &mut self.timeline_clips {
+                    if c.track_index >= effective_track {
+                        c.track_index += 1;
+                    }
+                }
+                let idx = effective_track - 1;
+                if idx <= self.overlay_tracks.len() {
+                    self.overlay_tracks
+                        .insert(idx, OverlayTrackHeaderState::default());
+                } else {
+                    self.overlay_tracks
+                        .resize(effective_track, OverlayTrackHeaderState::default());
+                }
+            } else if self.overlay_tracks.len() < effective_track {
+                self.overlay_tracks
+                    .resize(effective_track, OverlayTrackHeaderState::default());
+            }
+        }
+
+        let placed_start = if effective_track == 0 {
+            if self.timeline.main_track_magnet || was_empty {
+                self.main_track_duration_secs()
+            } else {
+                start_secs.max(0.0)
+            }
+        } else {
+            start_secs.max(0.0)
+        };
+
         let clip_id = self.next_timeline_clip_id;
         self.next_timeline_clip_id += 1;
 
         self.timeline_clips.push(TimelineClip {
             id: clip_id,
             media_id,
-            start_secs,
+            track_index: effective_track,
+            start_secs: placed_start,
             trim_in_secs,
             trim_out_secs,
             transform: VideoTransform::default(),
             volume_db: 0.0,
         });
 
+        self.sync_overlay_tracks();
         self.selected_media_id = None;
         self.selected_timeline_clip_id = Some(clip_id);
         self.is_playing = false;
@@ -886,7 +1093,9 @@ impl EditorWorkspaceState {
         self.timeline_clips.iter_mut().find(|c| c.id == id)
     }
 
-    /// Resolves the Timeline clip covering `time_secs` (or the last clip if playhead sits right at end).
+    /// Resolves the topmost visible Timeline clip covering `time_secs` (overlay tracks override the
+    /// main track beneath them, matching CapCut's compositing order), falling back to a clip ending
+    /// right at `time_secs` (`<= 0.05s`).
     #[must_use]
     pub fn active_timeline_clip_at(
         &self,
@@ -895,17 +1104,28 @@ impl EditorWorkspaceState {
         let clip = self
             .timeline_clips
             .iter()
-            .find(|c| time_secs >= c.start_secs && time_secs < c.end_secs())
+            .filter(|c| !self.is_track_hidden(c.track_index))
+            .filter(|c| time_secs >= c.start_secs && time_secs < c.end_secs())
+            .max_by_key(|c| (c.track_index, c.id))
             .or_else(|| {
                 self.timeline_clips
-                    .last()
+                    .iter()
+                    .filter(|c| !self.is_track_hidden(c.track_index))
                     .filter(|c| (time_secs - c.end_secs()).abs() <= 0.05)
+                    .max_by_key(|c| (c.track_index, c.id))
+            })
+            .or_else(|| {
+                self.timeline_clips
+                    .iter()
+                    .filter(|c| time_secs >= c.start_secs && time_secs < c.end_secs())
+                    .max_by_key(|c| (c.track_index, c.id))
             })?;
         let asset = self.media_by_id(clip.media_id)?;
         Some((clip, asset))
     }
 
-    /// Deletes the currently selected Timeline clip and compacts the main track when magnet is ON.
+    /// Deletes the currently selected Timeline clip, compacts the main track when magnet is ON,
+    /// and collapses any overlay track left completely empty.
     pub fn delete_selected_timeline_clip(&mut self) -> bool {
         let Some(sel_id) = self.selected_timeline_clip_id else {
             return false;
@@ -913,15 +1133,18 @@ impl EditorWorkspaceState {
         let Some(idx) = self.timeline_clips.iter().position(|c| c.id == sel_id) else {
             return false;
         };
+        let removed_track = self.timeline_clips[idx].track_index;
         self.timeline_undo_stack.push(self.timeline_clips.clone());
         self.timeline_redo_stack.clear();
         self.timeline_clips.remove(idx);
-        if self.timeline.main_track_magnet {
+        if removed_track == 0 && self.timeline.main_track_magnet {
             let mut cursor = 0.0;
-            for c in &mut self.timeline_clips {
+            for c in self.timeline_clips.iter_mut().filter(|c| c.track_index == 0) {
                 c.start_secs = cursor;
                 cursor = c.end_secs();
             }
+        } else if removed_track > 0 {
+            self.compact_empty_overlay_tracks();
         }
         self.selected_timeline_clip_id = None;
         self.is_playing = false;
@@ -958,6 +1181,7 @@ impl EditorWorkspaceState {
         let right = TimelineClip {
             id: right_id,
             media_id: clip.media_id,
+            track_index: clip.track_index,
             start_secs: t,
             trim_in_secs: split_src,
             trim_out_secs: clip.trim_out_secs,
@@ -970,14 +1194,18 @@ impl EditorWorkspaceState {
     }
 
     /// Trims a Timeline clip's left or right edge within its source media bounds and compacts
-    /// subsequent clips when `main_track_magnet` is enabled.
+    /// subsequent main-track clips when `main_track_magnet` is enabled.
     pub fn trim_timeline_clip(&mut self, clip_id: u64, is_left: bool, delta_secs: f64) -> bool {
-        if self.main_track.locked || delta_secs.abs() < 1e-4 {
+        if delta_secs.abs() < 1e-4 {
             return false;
         }
         let Some(idx) = self.timeline_clips.iter().position(|c| c.id == clip_id) else {
             return false;
         };
+        let clip_track = self.timeline_clips[idx].track_index;
+        if self.is_track_locked(clip_track) {
+            return false;
+        }
         let media_id = self.timeline_clips[idx].media_id;
         let max_src = self
             .media_by_id(media_id)
@@ -992,7 +1220,7 @@ impl EditorWorkspaceState {
             }
             let shift = new_in - clip.trim_in_secs;
             clip.trim_in_secs = new_in;
-            if !self.timeline.main_track_magnet {
+            if clip_track > 0 || !self.timeline.main_track_magnet {
                 clip.start_secs = (clip.start_secs + shift).max(0.0);
             }
         } else {
@@ -1003,9 +1231,9 @@ impl EditorWorkspaceState {
             }
             clip.trim_out_secs = new_out;
         }
-        if self.timeline.main_track_magnet {
+        if clip_track == 0 && self.timeline.main_track_magnet {
             let mut cursor = 0.0;
-            for c in &mut self.timeline_clips {
+            for c in self.timeline_clips.iter_mut().filter(|c| c.track_index == 0) {
                 c.start_secs = cursor;
                 cursor = c.end_secs();
             }
@@ -1024,6 +1252,7 @@ impl EditorWorkspaceState {
         };
         self.timeline_redo_stack.push(self.timeline_clips.clone());
         self.timeline_clips = prev;
+        self.sync_overlay_tracks();
         self.selected_timeline_clip_id = self.timeline_clips.last().map(|c| c.id);
         self.is_playing = false;
         let max_t = self.timeline_duration_secs();
@@ -1038,6 +1267,7 @@ impl EditorWorkspaceState {
         };
         self.timeline_undo_stack.push(self.timeline_clips.clone());
         self.timeline_clips = next;
+        self.sync_overlay_tracks();
         self.selected_timeline_clip_id = self.timeline_clips.last().map(|c| c.id);
         self.is_playing = false;
         let max_t = self.timeline_duration_secs();
@@ -1341,5 +1571,62 @@ mod tests {
         let orig_dur = state.timeline_clips[0].duration_secs();
         assert!(state.trim_timeline_clip(rem_id, false, -2.0));
         assert!((state.timeline_clips[0].duration_secs() - (orig_dur - 2.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn overlay_video_tracks_stack_composite_and_prune_cleanly() {
+        let mut state = EditorWorkspaceState::new_project("1212", "C:/Drafts");
+        let m1 = state.add_imported_media(
+            "C:/Downloads/base.mp4".to_owned(),
+            "base.mp4".to_owned(),
+            MediaAssetKind::Video,
+            20.0,
+            1920,
+            1080,
+            30.0,
+            "21:00:00".to_owned(),
+        );
+        let m2 = state.add_imported_media(
+            "C:/Downloads/overlay.mp4".to_owned(),
+            "overlay.mp4".to_owned(),
+            MediaAssetKind::Video,
+            10.0,
+            1920,
+            1080,
+            30.0,
+            "21:00:01".to_owned(),
+        );
+        let base_id = state
+            .add_media_to_timeline(m1, 0.0, 1.0, "21:00:02".to_owned())
+            .unwrap();
+        assert_eq!(state.overlay_track_count(), 0);
+
+        // Drop overlay above main track at 2.0s -> creates overlay track 1.
+        let ov_id = state
+            .add_media_to_timeline_on_track(m2, 0.0, 1.0, 1, 2.0, true, "21:00:03".to_owned())
+            .unwrap();
+        assert_eq!(state.overlay_track_count(), 1);
+        assert_eq!(state.selected_timeline_clip_id, Some(ov_id));
+        assert!((state.main_track_duration_secs() - 20.0).abs() < 1e-6);
+        assert!((state.timeline_duration_secs() - 20.0).abs() < 1e-6);
+
+        // Topmost visible track wins at 5.0s; hiding overlay track falls back to main track.
+        assert_eq!(state.active_timeline_clip_at(5.0).unwrap().0.id, ov_id);
+        state.toggle_track_hidden(1);
+        assert_eq!(state.active_timeline_clip_at(5.0).unwrap().0.id, base_id);
+        state.toggle_track_hidden(1);
+
+        // Deleting the only overlay clip prunes the empty overlay track without moving base clip.
+        state.selected_timeline_clip_id = Some(ov_id);
+        assert!(state.delete_selected_timeline_clip());
+        assert_eq!(state.overlay_track_count(), 0);
+        assert_eq!(state.timeline_clips.len(), 1);
+        assert_eq!(state.timeline_clips[0].id, base_id);
+        assert!((state.timeline_clips[0].start_secs - 0.0).abs() < 1e-6);
+
+        // Undo restores the overlay track cleanly.
+        assert!(state.undo_timeline());
+        assert_eq!(state.overlay_track_count(), 1);
+        assert_eq!(state.timeline_clips.len(), 2);
     }
 }

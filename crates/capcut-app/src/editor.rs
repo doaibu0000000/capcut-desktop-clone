@@ -127,6 +127,8 @@ pub struct EditorUiState {
     pub media_drag_candidate: Option<MediaDragCandidate>,
     /// Media asset currently dragged out of the Media bin (`72×72` floating cover).
     pub dragging_media_id: Option<u64>,
+    /// Computed CapCut timeline drop target (main-track placeholder vs above-track cyan insert line).
+    pending_timeline_drop: Option<TimelineDragTarget>,
     /// Timeline clip id driving the active `VideoPlaybackEngine` (`None` = Media bin preview).
     pub playback_clip_id: Option<u64>,
     /// Last requested paused Timeline still decode `(clip_id, phys_w, phys_h, src_ms)`.
@@ -729,18 +731,47 @@ pub fn show_editor_workspace(
         let over_media = pointer.is_some_and(|p| rects.media.contains(p));
         if cancel {
             ui_state.dragging_media_id = None;
+            ui_state.pending_timeline_drop = None;
         } else if released {
             ui_state.dragging_media_id = None;
+            let drop_target = ui_state.pending_timeline_drop.take();
             if over_timeline {
                 let (in_r, out_r) = ui_state
                     .media_trim_ranges
                     .get(&drag_id)
                     .copied()
                     .unwrap_or((0.0, 1.0));
-                if state
-                    .add_media_to_timeline(drag_id, in_r, out_r, media_import::local_time_hms())
-                    .is_some()
-                {
+                let saved_hms = media_import::local_time_hms();
+                let added = match drop_target {
+                    Some(TimelineDragTarget::InsertOverlayTrack {
+                        insert_track_index,
+                        start_secs,
+                        ..
+                    }) => state.add_media_to_timeline_on_track(
+                        drag_id,
+                        in_r,
+                        out_r,
+                        insert_track_index,
+                        start_secs,
+                        true,
+                        saved_hms,
+                    ),
+                    Some(TimelineDragTarget::ExistingTrack {
+                        track_index,
+                        start_secs,
+                        ..
+                    }) => state.add_media_to_timeline_on_track(
+                        drag_id,
+                        in_r,
+                        out_r,
+                        track_index,
+                        start_secs,
+                        false,
+                        saved_hms,
+                    ),
+                    None => state.add_media_to_timeline(drag_id, in_r, out_r, saved_hms),
+                };
+                if added.is_some() {
                     ui_state.reset_player_cache();
                     if let Some(asset) = state.media_by_id(drag_id) {
                         ui_state.ensure_asset_scrub_cache(asset, ui.ctx().clone());
@@ -1010,8 +1041,11 @@ fn poll_media_imports_and_playback(
                 toggle_timeline_playback(state, ui_state, ui.ctx());
             }
         }
+        let sel_track_locked = state
+            .selected_timeline_clip()
+            .is_some_and(|c| state.is_track_locked(c.track_index));
         let mut edited = false;
-        if del && state.selected_timeline_clip_id.is_some() && !state.main_track.locked {
+        if del && state.selected_timeline_clip_id.is_some() && !sel_track_locked {
             edited |= state.delete_selected_timeline_clip();
         }
         if undo {
@@ -1020,7 +1054,7 @@ fn poll_media_imports_and_playback(
         if redo {
             edited |= state.redo_timeline();
         }
-        if split && !state.main_track.locked {
+        if split && !sel_track_locked {
             edited |= state.split_selected_timeline_clip();
         }
         if edited {
@@ -1268,7 +1302,11 @@ fn toggle_timeline_playback(
                     desired_phys,
                     ctx.clone(),
                 );
-                let live_gain = if state.main_track.muted { 0.0 } else { clip.volume_linear_gain() };
+                let live_gain = if state.is_track_muted(clip.track_index) {
+                    0.0
+                } else {
+                    clip.volume_linear_gain()
+                };
                 engine.set_audio_gain(live_gain);
                 ui_state.playback = Some(engine);
                 ui_state.playback_clip_id = Some(clip.id);
@@ -1299,7 +1337,7 @@ fn drive_timeline_playback(
         ui_state.stop_playback();
         return;
     };
-    let muted = state.main_track.muted;
+    let muted = state.is_track_muted(clip.track_index);
 
     if asset.kind == MediaAssetKind::Photo {
         ui_state.stop_playback();
@@ -5643,7 +5681,9 @@ fn show_timeline_panel(
     );
 
     // --- Scrollable `leftTabBar` (`MainTimeLineToolBar.qml` L298-377: `spacing: 12`, 9 native 24×24 tools) ---
-    let has_sel_clip = state.selected_timeline_clip().is_some() && !state.main_track.locked;
+    let has_sel_clip = state
+        .selected_timeline_clip()
+        .is_some_and(|c| !state.is_track_locked(c.track_index));
     let can_redo = !state.timeline_redo_stack.is_empty();
     let left_tools: [(&str, &egui::TextureHandle, bool, &str, &str); 9] = [
         ("tl_undo", &editor_icons.tl_undo, true, "Undo(Ctrl+Z)", ""),
@@ -5711,7 +5751,10 @@ fn show_timeline_panel(
             "tl_split" => state.split_selected_timeline_clip(),
             "tl_del_l" | "tl_del_r" => delete_side_of_playhead(state, tool == "tl_del_l"),
             "tl_delete" => {
-                let ok = !state.main_track.locked && state.delete_selected_timeline_clip();
+                let sel_locked = state
+                    .selected_timeline_clip()
+                    .is_some_and(|c| state.is_track_locked(c.track_index));
+                let ok = !sel_locked && state.delete_selected_timeline_clip();
                 if !ok {
                     ui_state.show_toast("Select a clip to delete", now);
                 }
@@ -6854,6 +6897,329 @@ struct MainTrackLayout {
     cover: Rect,
 }
 
+/// CapCut 10.0 REA timeline track stack constants (`VECConstKeys` + `MainTimeLineVideoTrack.qml`
+/// + `MainTimeLineTrackBase.qml` + `MainTimeLineFollowSegments.qml`):
+/// - Secondary/overlay video clip height: `50px` inside `52px` lane (`kSegmentVerticalGap = 1px`).
+/// - Vertical gap between adjacent track lanes (`kTrackGap`): `2px` (`4px` clip-to-clip visual gap).
+/// - Floating drag ghost height (`MainTimeLineFollowSegments.qml`): `50px`.
+const TIMELINE_OVERLAY_CLIP_H: f32 = 50.0;
+const TIMELINE_SEGMENT_V_GAP: f32 = 1.0;
+const TIMELINE_TRACK_GAP: f32 = 2.0;
+const TIMELINE_DRAG_GHOST_H: f32 = 50.0;
+
+#[derive(Debug, Clone, Copy)]
+struct OverlayTrackLayout {
+    track_index: usize,
+    /// Full track lane (`52px` tall = `50px` clip + `1px` top/bottom `kSegmentVerticalGap`).
+    lane: Rect,
+    clip_min_y: f32,
+    clip_h: f32,
+    /// `video | lock | hide | mute` `16×16` header icons (`24px` pitch).
+    header_icons: [Rect; 4],
+}
+
+#[derive(Debug, Clone)]
+struct TimelineTrackStackLayout {
+    /// Main video track (`track_index == 0`) lane (`clip_h + 2px`), `Cover`, and header icons.
+    main: MainTrackLayout,
+    main_clip_min_y: f32,
+    main_clip_h: f32,
+    /// Overlay video tracks (`track_index = 1..=N`) ordered bottom-to-top above the main track.
+    overlays: Vec<OverlayTrackLayout>,
+}
+
+impl TimelineTrackStackLayout {
+    fn clip_vertical_band(&self, track_index: usize) -> (f32, f32) {
+        if track_index == 0 {
+            (self.main_clip_min_y, self.main_clip_h)
+        } else if let Some(ov) = self.overlays.iter().find(|o| o.track_index == track_index) {
+            (ov.clip_min_y, ov.clip_h)
+        } else {
+            (self.main_clip_min_y, self.main_clip_h)
+        }
+    }
+}
+
+/// Computes the vertical stack of the main video track (`track_index == 0`) plus any overlay video
+/// tracks (`track_index >= 1`) stacked upward above it matching CapCut `MainTimeLineTrackBase.qml`.
+fn compute_timeline_track_stack(
+    panel_rect: Rect,
+    canvas: &TimelineCanvasLayout,
+    main_clip_h: f32,
+    overlay_count: usize,
+    scroll_x: f32,
+) -> TimelineTrackStackLayout {
+    let min_top = (canvas.header_divider.min.y + 4.0).round();
+    let max_bot = (canvas.scrollbar_rect.min.y - 6.0).max(min_top + 40.0).round();
+    let avail_h = (max_bot - min_top).max(40.0);
+    let clip_h = main_clip_h.min((avail_h - TIMELINE_SEGMENT_V_GAP * 2.0).max(36.0)).round();
+    let main_lane_h = clip_h + TIMELINE_SEGMENT_V_GAP * 2.0;
+
+    let overlay_lane_h = TIMELINE_OVERLAY_CLIP_H + TIMELINE_SEGMENT_V_GAP * 2.0; // 52px
+    let overlay_stride = overlay_lane_h + TIMELINE_TRACK_GAP; // 54px
+    let overlays_total_h = (overlay_count as f32) * overlay_stride;
+
+    // Preserve CapCut's centered main track when 0 overlays exist, and adsorb downward when overlays
+    // stack upward so upper tracks remain cleanly below the ruler.
+    let base_top = (canvas.drop_rect.center().y - main_lane_h * 0.5).round();
+    let desired_top = if overlay_count > 0 && base_top - overlays_total_h < min_top {
+        (min_top + overlays_total_h).min((max_bot - main_lane_h).max(min_top))
+    } else {
+        base_top.clamp(min_top, (max_bot - main_lane_h).max(min_top))
+    }
+    .round();
+
+    let main_lane = Rect::from_min_max(
+        Pos2::new(panel_rect.min.x, desired_top),
+        Pos2::new(panel_rect.max.x, desired_top + main_lane_h),
+    );
+    let main_cy = main_lane.center().y.round();
+    let mut header_icons = [Rect::NOTHING; 5];
+    for (i, r) in header_icons.iter_mut().enumerate() {
+        let cx = panel_rect.min.x + 15.0 + 24.0 * (i as f32);
+        *r = Rect::from_center_size(Pos2::new(cx, main_cy), Vec2::splat(16.0));
+    }
+    let cover = Rect::from_min_size(
+        Pos2::new((canvas.playhead_min_x - scroll_x - 8.0 - 38.0).round(), main_cy - 19.0),
+        Vec2::splat(38.0),
+    );
+    let main = MainTrackLayout {
+        lane: main_lane,
+        header_icons,
+        cover,
+    };
+
+    let mut overlays = Vec::with_capacity(overlay_count);
+    for idx in 0..overlay_count {
+        let track_index = idx + 1;
+        let lane_bot = desired_top - TIMELINE_TRACK_GAP - (idx as f32) * overlay_stride;
+        let lane_top = lane_bot - overlay_lane_h;
+        let lane = Rect::from_min_max(
+            Pos2::new(panel_rect.min.x, lane_top),
+            Pos2::new(panel_rect.max.x, lane_bot),
+        );
+        let ov_cy = lane.center().y.round();
+        let mut ov_icons = [Rect::NOTHING; 4];
+        for (i, r) in ov_icons.iter_mut().enumerate() {
+            let cx = panel_rect.min.x + 15.0 + 24.0 * (i as f32);
+            *r = Rect::from_center_size(Pos2::new(cx, ov_cy), Vec2::splat(16.0));
+        }
+        overlays.push(OverlayTrackLayout {
+            track_index,
+            lane,
+            clip_min_y: lane_top + TIMELINE_SEGMENT_V_GAP,
+            clip_h: TIMELINE_OVERLAY_CLIP_H,
+            header_icons: ov_icons,
+        });
+    }
+
+    TimelineTrackStackLayout {
+        main,
+        main_clip_min_y: desired_top + TIMELINE_SEGMENT_V_GAP,
+        main_clip_h: clip_h,
+        overlays,
+    }
+}
+
+/// CapCut drag-over resolution matching `MainTimeLineHighlightTipsSegment.qml` (gray bordered
+/// placeholder on an existing track) vs `MainTimeLineHighlightTipsTrack.qml` (`1.5px` horizontal
+/// cyan line inserting a new overlay video track above/between existing tracks).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TimelineDragTarget {
+    ExistingTrack {
+        track_index: usize,
+        start_secs: f64,
+        placeholder_rect: Rect,
+        snap_line_x: Option<f32>,
+    },
+    InsertOverlayTrack {
+        insert_track_index: usize,
+        start_secs: f64,
+        insert_line_y: f32,
+        snap_line_x: Option<f32>,
+    },
+}
+
+impl TimelineDragTarget {
+    #[must_use]
+    fn start_secs(self) -> f64 {
+        match self {
+            Self::ExistingTrack { start_secs, .. }
+            | Self::InsertOverlayTrack { start_secs, .. } => start_secs,
+        }
+    }
+
+    #[must_use]
+    fn snap_line_x(self) -> Option<f32> {
+        match self {
+            Self::ExistingTrack { snap_line_x, .. }
+            | Self::InsertOverlayTrack { snap_line_x, .. } => snap_line_x,
+        }
+    }
+}
+
+/// Snaps a dragged clip's start timestamp against `00:00`, the playhead, and existing clip edges
+/// when `auto_snapping` is enabled (`8px` magnetic threshold).
+fn snap_drag_start_secs(
+    pointer_x: f32,
+    origin_x: f32,
+    px_per_sec: f32,
+    clip_dur_secs: f64,
+    state: &EditorWorkspaceState,
+) -> (f64, Option<f32>) {
+    let pps = px_per_sec.max(0.01);
+    let raw_t = f64::from((pointer_x - origin_x) / pps).max(0.0);
+    if !state.timeline.auto_snapping {
+        return (raw_t, None);
+    }
+    let thresh_secs = f64::from(8.0 / pps);
+    let mut candidates = Vec::with_capacity(2 + state.timeline_clips.len() * 2);
+    candidates.push(0.0_f64);
+    candidates.push(state.timeline_playhead_secs.max(0.0));
+    for c in &state.timeline_clips {
+        candidates.push(c.start_secs);
+        candidates.push(c.end_secs());
+    }
+
+    let mut best_dist = thresh_secs;
+    let mut snapped_start = raw_t;
+    let mut snap_x: Option<f32> = None;
+
+    for cand in candidates {
+        let d_left = (raw_t - cand).abs();
+        if d_left < best_dist {
+            best_dist = d_left;
+            snapped_start = cand.max(0.0);
+            snap_x = Some((origin_x + (cand as f32) * pps).round());
+        }
+        let cand_from_right = cand - clip_dur_secs;
+        if cand_from_right >= 0.0 {
+            let d_right = (raw_t - cand_from_right).abs();
+            if d_right < best_dist {
+                best_dist = d_right;
+                snapped_start = cand_from_right;
+                snap_x = Some((origin_x + (cand as f32) * pps).round());
+            }
+        }
+    }
+    (snapped_start, snap_x)
+}
+
+/// Resolves whether a dragged media clip targets the main track (full-height bordered gray
+/// placeholder), an existing non-overlapping overlay track, or inserts a new overlay track above
+/// (horizontal `1.5px` cyan insertion line matching `MainTimeLineHighlightTipsTrack.qml`).
+fn compute_timeline_drag_target(
+    pointer: Pos2,
+    origin_x: f32,
+    px_per_sec: f32,
+    clip_dur_secs: f64,
+    stack: &TimelineTrackStackLayout,
+    state: &EditorWorkspaceState,
+) -> TimelineDragTarget {
+    let w = ((clip_dur_secs as f32) * px_per_sec).round().max(8.0);
+    if state.timeline_clips.is_empty() {
+        return TimelineDragTarget::ExistingTrack {
+            track_index: 0,
+            start_secs: 0.0,
+            placeholder_rect: Rect::from_min_size(
+                Pos2::new(origin_x.round(), stack.main_clip_min_y),
+                Vec2::new(w, stack.main_clip_h),
+            ),
+            snap_line_x: None,
+        };
+    }
+
+    // Main track (`track_index == 0`): pointer on or below the main track top edge -> append slot
+    // matching exact full main-track clip height (`74px` at Default) + `2px` crisp gap after clip.
+    if pointer.y >= stack.main.lane.min.y {
+        let main_end = state.main_track_duration_secs();
+        let gap = if main_end > 0.0 { 2.0 } else { 0.0 };
+        let slot_x = (origin_x + (main_end as f32) * px_per_sec + gap).round();
+        let slot_w = (w - gap).max(8.0);
+        return TimelineDragTarget::ExistingTrack {
+            track_index: 0,
+            start_secs: main_end,
+            placeholder_rect: Rect::from_min_size(
+                Pos2::new(slot_x, stack.main_clip_min_y),
+                Vec2::new(slot_w, stack.main_clip_h),
+            ),
+            snap_line_x: None,
+        };
+    }
+
+    // Above the main track: snap horizontally and check existing overlay tracks or insert a new one.
+    let (snapped_start, snap_line_x) =
+        snap_drag_start_secs(pointer.x, origin_x, px_per_sec, clip_dur_secs, state);
+
+    if let Some(top_ov) = stack.overlays.last() {
+        if pointer.y < top_ov.lane.min.y {
+            return TimelineDragTarget::InsertOverlayTrack {
+                insert_track_index: top_ov.track_index + 1,
+                start_secs: snapped_start,
+                insert_line_y: (top_ov.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                snap_line_x,
+            };
+        }
+        for ov in stack.overlays.iter().rev() {
+            if pointer.y >= ov.lane.min.y && pointer.y <= ov.lane.max.y {
+                let edge_zone = (ov.lane.height() / 6.0).clamp(6.0, 10.0);
+                if pointer.y < ov.lane.min.y + edge_zone {
+                    return TimelineDragTarget::InsertOverlayTrack {
+                        insert_track_index: ov.track_index + 1,
+                        start_secs: snapped_start,
+                        insert_line_y: (ov.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                        snap_line_x,
+                    };
+                }
+                if pointer.y > ov.lane.max.y - edge_zone {
+                    return TimelineDragTarget::InsertOverlayTrack {
+                        insert_track_index: ov.track_index,
+                        start_secs: snapped_start,
+                        insert_line_y: (ov.lane.max.y + 1.0).round(),
+                        snap_line_x,
+                    };
+                }
+                if !state.has_overlap_on_track(ov.track_index, snapped_start, clip_dur_secs, None) {
+                    let sx = (origin_x + (snapped_start as f32) * px_per_sec).round();
+                    return TimelineDragTarget::ExistingTrack {
+                        track_index: ov.track_index,
+                        start_secs: snapped_start,
+                        placeholder_rect: Rect::from_min_size(
+                            Pos2::new(sx, ov.clip_min_y),
+                            Vec2::new(w, ov.clip_h),
+                        ),
+                        snap_line_x,
+                    };
+                }
+                return TimelineDragTarget::InsertOverlayTrack {
+                    insert_track_index: ov.track_index + 1,
+                    start_secs: snapped_start,
+                    insert_line_y: (ov.lane.min.y - TIMELINE_TRACK_GAP).round(),
+                    snap_line_x,
+                };
+            }
+            if pointer.y > ov.lane.max.y {
+                return TimelineDragTarget::InsertOverlayTrack {
+                    insert_track_index: ov.track_index,
+                    start_secs: snapped_start,
+                    insert_line_y: (ov.lane.max.y + 1.0).round(),
+                    snap_line_x,
+                };
+            }
+        }
+    }
+
+    // No overlay tracks yet (or right above main track): insert overlay track 1 with cyan line
+    // directly along the top of the main track (`MainTimeLineHighlightTipsTrack.qml`).
+    TimelineDragTarget::InsertOverlayTrack {
+        insert_track_index: 1,
+        start_secs: snapped_start,
+        insert_line_y: (stack.main.lane.min.y - TIMELINE_TRACK_GAP).round(),
+        snap_line_x,
+    }
+}
+
+#[cfg(test)]
 fn compute_main_track_layout(
     panel_rect: Rect,
     canvas: &TimelineCanvasLayout,
@@ -7236,7 +7602,10 @@ fn scrub_timeline_playhead(
 /// `Delete left (Q)` / `Delete right (W)`: splits the selected clip at the playhead and removes one side
 /// as a single undoable edit.
 fn delete_side_of_playhead(state: &mut EditorWorkspaceState, left: bool) -> bool {
-    if state.main_track.locked {
+    let Some(sel_track) = state.selected_timeline_clip().map(|c| c.track_index) else {
+        return false;
+    };
+    if state.is_track_locked(sel_track) {
         return false;
     }
     let undo_len = state.timeline_undo_stack.len();
@@ -7247,7 +7616,7 @@ fn delete_side_of_playhead(state: &mut EditorWorkspaceState, left: bool) -> bool
     let Some(idx) = state.timeline_clips.iter().position(|c| Some(c.id) == right_id) else {
         return true;
     };
-    if idx == 0 {
+    if idx == 0 || state.timeline_clips[idx - 1].track_index != sel_track {
         return true;
     }
     let left_id = state.timeline_clips[idx - 1].id;
@@ -7296,26 +7665,141 @@ fn show_main_track_content(
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     let now = ui.input(|i| i.time);
     let clip_h = state.main_track.height_mode.clip_height_px();
-    let layout = compute_main_track_layout(panel_rect, canvas, clip_h, ui_state.timeline_scroll_x);
+    let overlay_count = state.overlay_track_count();
+    let stack = compute_timeline_track_stack(
+        panel_rect,
+        canvas,
+        clip_h,
+        overlay_count,
+        ui_state.timeline_scroll_x,
+    );
+    let layout = stack.main;
     let has_clips = !state.timeline_clips.is_empty();
     let canvas_clip = Rect::from_min_max(
         Pos2::new(canvas.header_divider.max.x, canvas.header_divider.min.y),
         Pos2::new(panel_rect.max.x - 6.0, canvas.scrollbar_rect.min.y - 2.0),
     );
     let mut header_tip: Option<(Pos2, &'static str)> = None;
+    ui_state.pending_timeline_drop = None;
 
     // Blank canvas click deselects the Timeline clip (`Project | Details`) AND jumps playhead to clicked X.
     let blank_resp = ui.interact(canvas_clip, egui::Id::NULL.with("ed_tl_canvas_blank"), Sense::click());
 
-    // Bottom-adsorbed main-track left header band (`TimeLineTrackHeader.qml` L15:
-    // `LVColor.Fill_Background_Level4` = `#2A2A2A` left of `foldLine`, keeping canvas `#262626` clean).
+    // Track lane surfaces (`MainTimeLineTrackBase.qml` L20–48):
+    // - Main track (`#292929` lane across canvas, `#2A2A2A` left header band)
+    // - Overlay video tracks (`#292929` normal, `#2F2F2F` + `1px #333333` top/bottom border when highlighted).
+    let selected_track = state.selected_timeline_clip().map(|c| c.track_index);
     if has_clips {
+        let main_canvas_lane = Rect::from_min_max(
+            Pos2::new(canvas_clip.min.x, layout.lane.min.y),
+            Pos2::new(canvas_clip.max.x, layout.lane.max.y),
+        )
+        .intersect(canvas_clip);
+        if main_canvas_lane.is_positive() {
+            ui.painter().rect_filled(
+                main_canvas_lane,
+                CornerRadius::ZERO,
+                Color32::from_rgb(0x29, 0x29, 0x29),
+            );
+        }
         let header_band = Rect::from_min_max(
-            Pos2::new(panel_rect.min.x, (layout.lane.min.y - 1.0).max(canvas.header_divider.min.y)),
-            Pos2::new(canvas.header_divider.min.x, (layout.lane.max.y + 1.0).min(canvas.scrollbar_rect.min.y)),
+            Pos2::new(panel_rect.min.x, layout.lane.min.y.max(canvas.header_divider.min.y)),
+            Pos2::new(canvas.header_divider.min.x, layout.lane.max.y.min(canvas.scrollbar_rect.min.y)),
         );
         ui.painter()
             .rect_filled(header_band, CornerRadius::ZERO, Color32::from_rgb(0x2A, 0x2A, 0x2A));
+
+        for ov in &stack.overlays {
+            let highlighted = selected_track == Some(ov.track_index);
+            let lane_bg = if highlighted {
+                Color32::from_rgb(0x2F, 0x2F, 0x2F)
+            } else {
+                Color32::from_rgb(0x29, 0x29, 0x29)
+            };
+            let ov_canvas_lane = Rect::from_min_max(
+                Pos2::new(canvas_clip.min.x, ov.lane.min.y),
+                Pos2::new(canvas_clip.max.x, ov.lane.max.y),
+            )
+            .intersect(canvas_clip);
+            if ov_canvas_lane.is_positive() {
+                ui.painter()
+                    .rect_filled(ov_canvas_lane, CornerRadius::ZERO, lane_bg);
+                if highlighted {
+                    let line_col = Color32::from_rgb(0x33, 0x33, 0x33);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(ov_canvas_lane.min, Vec2::new(ov_canvas_lane.width(), 1.0)),
+                        CornerRadius::ZERO,
+                        line_col,
+                    );
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(ov_canvas_lane.min.x, ov_canvas_lane.max.y - 1.0),
+                            Vec2::new(ov_canvas_lane.width(), 1.0),
+                        ),
+                        CornerRadius::ZERO,
+                        line_col,
+                    );
+                }
+            }
+            let ov_header_band = Rect::from_min_max(
+                Pos2::new(panel_rect.min.x, ov.lane.min.y.max(canvas.header_divider.min.y)),
+                Pos2::new(canvas.header_divider.min.x, ov.lane.max.y.min(canvas.scrollbar_rect.min.y)),
+            );
+            if ov_header_band.is_positive() {
+                ui.painter()
+                    .rect_filled(ov_header_band, CornerRadius::ZERO, lane_bg);
+                if !ui_state.timeline_header_folded {
+                    let ov_locked = state.is_track_locked(ov.track_index);
+                    let ov_hidden = state.is_track_hidden(ov.track_index);
+                    let ov_muted = state.is_track_muted(ov.track_index);
+                    let ov_icons: [(&egui::TextureHandle, u8); 4] = [
+                        (&editor_icons.th_video, 0),
+                        (if ov_locked { &editor_icons.th_lock_on } else { &editor_icons.th_lock_off }, 1),
+                        (if ov_hidden { &editor_icons.th_hide_on } else { &editor_icons.th_hide_off }, 2),
+                        (if ov_muted { &editor_icons.th_mute_on } else { &editor_icons.th_mute_off }, 3),
+                    ];
+                    for (tex, code) in ov_icons {
+                        let r = ov.header_icons[code as usize];
+                        if code > 0 {
+                            let hit = r.expand(3.0);
+                            let resp = ui.interact(
+                                hit,
+                                egui::Id::NULL.with(("ed_ov_th_icon", ov.track_index, code)),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(
+                                    hit,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                );
+                                let tip = match code {
+                                    1 => if ov_locked { "Unlock track" } else { "Lock track" },
+                                    2 => if ov_hidden { "Show track" } else { "Hide track" },
+                                    _ => if ov_muted { "Unmute track" } else { "Mute track" },
+                                };
+                                header_tip = Some((Pos2::new(r.center().x, r.max.y), tip));
+                            }
+                            if resp.clicked() {
+                                match code {
+                                    1 => state.toggle_track_locked(ov.track_index),
+                                    2 => state.toggle_track_hidden(ov.track_index),
+                                    _ => state.toggle_track_muted(ov.track_index),
+                                }
+                            }
+                        }
+                        ui.painter().image(tex.id(), r, uv, Color32::WHITE);
+                    }
+                } else {
+                    let r = Rect::from_center_size(
+                        Pos2::new((panel_rect.min.x + 14.0).round(), ov.lane.center().y.round()),
+                        Vec2::splat(16.0),
+                    );
+                    ui.painter().image(editor_icons.th_video.id(), r, uv, Color32::WHITE);
+                }
+            }
+        }
     }
 
     // Track header icons (`TimeLineTrackHeader.qml` L123-245):
@@ -7496,9 +7980,13 @@ fn show_main_track_content(
         let Some(asset) = state.media_by_id(clip.media_id).cloned() else {
             continue;
         };
+        let (clip_min_y, clip_band_h) = stack.clip_vertical_band(clip.track_index);
+        let track_locked = state.is_track_locked(clip.track_index);
+        let track_hidden = state.is_track_hidden(clip.track_index);
+        let track_muted = state.is_track_muted(clip.track_index);
         let x0 = (origin_x + (clip.start_secs as f32) * px_per_sec).round();
         let w = ((clip.duration_secs() as f32) * px_per_sec).round().max(4.0);
-        let clip_rect = Rect::from_min_size(Pos2::new(x0, layout.lane.min.y), Vec2::new(w, layout.lane.height()));
+        let clip_rect = Rect::from_min_size(Pos2::new(x0, clip_min_y), Vec2::new(w, clip_band_h));
         let vis = clip_rect.intersect(canvas_clip);
         if !vis.is_positive() {
             continue;
@@ -7509,13 +7997,13 @@ fn show_main_track_content(
         }
 
         let resp = ui.interact(vis, egui::Id::NULL.with(("ed_tl_clip", clip.id)), Sense::click());
-        if resp.clicked() && !state.main_track.locked {
+        if resp.clicked() && !track_locked {
             clicked_clip = Some(clip.id);
         }
 
         // Left / right `6px` clip edge trim handles (`MainTimeLineSegmentVideo.qml`: `cursor_cut_left`/`right`).
         let mut edge_hovered = false;
-        if !state.main_track.locked && clip_rect.width() >= 14.0 {
+        if !track_locked && clip_rect.width() >= 14.0 {
             for is_left in [true, false] {
                 let edge_rect = if is_left {
                     Rect::from_min_size(clip_rect.min, Vec2::new(6.0, clip_rect.height()))
@@ -7571,7 +8059,7 @@ fn show_main_track_content(
         );
         let mut vol_hovered_or_dragged = false;
         if has_audio_strip
-            && !state.main_track.locked
+            && !track_locked
             && ui_state.trimming_clip.is_none()
             && wave_rect.height() >= 4.0
             && clip_rect.width() >= 16.0
@@ -7645,12 +8133,12 @@ fn show_main_track_content(
                 &asset,
                 px_per_sec,
                 waveform_size,
-                state.main_track.muted,
+                track_muted,
                 vol_hovered_or_dragged,
                 ui_state,
                 cleartype_text,
             );
-            if state.main_track.hidden || state.main_track.locked {
+            if track_hidden || track_locked {
                 ui.painter().rect_filled(
                     clip_rect,
                     CornerRadius::same(4),
@@ -7661,13 +8149,13 @@ fn show_main_track_content(
                 ui.painter().rect_stroke(
                     clip_rect,
                     CornerRadius::same(4),
-                    Stroke::new(1.5, Color32::WHITE),
+                    Stroke::new(2.0, Color32::WHITE),
                     StrokeKind::Inside,
                 );
             }
             // Hover fade-in / fade-out circular anchors (`MainTimeLineSegmentVideo.qml` L402-436:
             // `8×8` white ring + `4×4` dark core at bottom-left/right above waveform edge).
-            if clip_hovered && !state.main_track.locked && clip_rect.width() >= 24.0 {
+            if clip_hovered && !track_locked && clip_rect.width() >= 24.0 {
                 let anchor_y = (clip_rect.max.y - wave_h.max(12.0)).clamp(clip_rect.min.y + 20.0, clip_rect.max.y - 6.0).round();
                 for ax in [clip_rect.min.x + 5.0, clip_rect.max.x - 5.0] {
                     let center = Pos2::new(ax.round(), anchor_y);
@@ -7685,6 +8173,12 @@ fn show_main_track_content(
             state.selected_timeline_clip_id = Some(cid);
             ui_state.dragging_volume_clip_id = Some(cid);
         }
+        let clip_track = state
+            .timeline_clips
+            .iter()
+            .find(|c| c.id == cid)
+            .map_or(0, |c| c.track_index);
+        let track_is_muted = state.is_track_muted(clip_track);
         if let Some(c) = state.timeline_clips.iter_mut().find(|c| c.id == cid) {
             c.volume_db = new_db.clamp(
                 capcut_core::editor::VOLUME_DB_MIN,
@@ -7692,7 +8186,7 @@ fn show_main_track_content(
             );
             if ui_state.playback_clip_id == Some(cid) {
                 if let Some(pb) = ui_state.playback.as_ref() {
-                    let live_gain = if state.main_track.muted { 0.0 } else { c.volume_linear_gain() };
+                    let live_gain = if track_is_muted { 0.0 } else { c.volume_linear_gain() };
                     pb.set_audio_gain(live_gain);
                 }
             }
@@ -7766,7 +8260,11 @@ fn show_main_track_content(
         }
     }
 
-    // Drag-over feedback: gray drop slot at the append position + teal ghost clip following the cursor.
+    // Drag-over feedback (`MainTimeLineHighlightTipsSegment.qml`, `MainTimeLineHighlightTipsTrack.qml`,
+    // `MainTimeLineHighlightTipsLine.qml`, and `MainTimeLineFollowSegments.qml`):
+    // - On main/overlay track: full track-height gray bordered drop slot (`#3A3A3A` + `1px #404040`).
+    // - Above main track (or between/over overlay tracks): full-width `1.5px` `#004D52` horizontal
+    //   cyan track-insertion line (with NO main-track gray placeholder!) + `50px` dark-teal ghost clip.
     if let (Some(media_id), Some(p)) = (drag_media, pointer) {
         if let Some(asset) = state.media_by_id(media_id).cloned() {
             let (in_r, out_r) = ui_state
@@ -7776,42 +8274,106 @@ fn show_main_track_content(
                 .unwrap_or((0.0, 1.0));
             let dur = (f64::from(out_r - in_r) * asset.duration_secs).max(0.1);
             let w = ((dur as f32) * px_per_sec).round().max(8.0);
-            let slot_x = (origin_x + (state.timeline_duration_secs() as f32) * px_per_sec).round();
-            let slot = Rect::from_min_size(
-                Pos2::new(slot_x, (layout.lane.center().y - 24.0).round()),
-                Vec2::new(w, 48.0),
-            );
+            let target = compute_timeline_drag_target(p, origin_x, px_per_sec, dur, &stack, state);
+            ui_state.pending_timeline_drop = Some(target);
+
+            let ghost_x = match target {
+                TimelineDragTarget::ExistingTrack { track_index: 0, .. } if has_clips => {
+                    (p.x - 2.0).round()
+                }
+                _ => (origin_x + (target.start_secs() as f32) * px_per_sec).round(),
+            };
+            let mut ghost_y = (p.y - TIMELINE_DRAG_GHOST_H * 0.5)
+                .max(canvas_clip.min.y + 2.0)
+                .round();
+            if let TimelineDragTarget::InsertOverlayTrack {
+                insert_track_index,
+                insert_line_y,
+                ..
+            } = target
+            {
+                if insert_track_index > stack.overlays.len() {
+                    let max_above_y =
+                        (insert_line_y - TIMELINE_DRAG_GHOST_H - 6.0).max(canvas_clip.min.y + 2.0);
+                    ghost_y = ghost_y.min(max_above_y).round();
+                }
+            }
             let ghost = Rect::from_min_size(
-                Pos2::new((p.x - 2.0).round(), (p.y - 33.0).round()),
-                Vec2::new(w, 48.0),
+                Pos2::new(ghost_x, ghost_y),
+                Vec2::new(w, TIMELINE_DRAG_GHOST_H),
             );
+
             ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_clip), |ui| {
                 ui.set_clip_rect(canvas_clip);
-                ui.painter()
-                    .rect_filled(slot, CornerRadius::same(4), Color32::from_rgb(0x3A, 0x3A, 0x3A));
-                let ghost_bg = Color32::from_rgba_unmultiplied(0x01, 0x49, 0x50, 235);
+                match target {
+                    TimelineDragTarget::ExistingTrack { placeholder_rect, .. } => {
+                        ui.painter().rect(
+                            placeholder_rect,
+                            CornerRadius::same(4),
+                            Color32::from_rgb(0x3A, 0x3A, 0x3A),
+                            Stroke::new(1.0, Color32::from_rgb(0x40, 0x40, 0x40)),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    TimelineDragTarget::InsertOverlayTrack { insert_line_y, .. } => {
+                        let soft = Color32::from_rgba_unmultiplied(0x00, 0x4D, 0x52, 90);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(canvas_clip.min.x, insert_line_y - 1.0),
+                                Vec2::new(canvas_clip.width(), 3.0),
+                            ),
+                            CornerRadius::ZERO,
+                            soft,
+                        );
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(canvas_clip.min.x, insert_line_y),
+                                Vec2::new(canvas_clip.width(), 1.5),
+                            ),
+                            CornerRadius::ZERO,
+                            Color32::from_rgb(0x00, 0x4D, 0x52),
+                        );
+                    }
+                }
+                if let Some(sx) = target.snap_line_x() {
+                    if sx >= canvas_clip.min.x && sx <= canvas_clip.max.x {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(sx, canvas_clip.min.y),
+                                Vec2::new(1.5, canvas_clip.height()),
+                            ),
+                            CornerRadius::ZERO,
+                            Color32::from_rgb(0x00, 0x4D, 0x52),
+                        );
+                    }
+                }
+
+                // `MainTimeLineFollowSegments.qml` L100-130 & L218-255 (`50px` tall `#014A51`, `r=4`,
+                // top-left `14px` pill `leftMargin: 4`, `top + 2`, `OverlineRegular10` `#F0F0F0`).
+                let ghost_bg = Color32::from_rgba_unmultiplied(0x01, 0x4A, 0x51, 242);
                 ui.painter().rect_filled(ghost, CornerRadius::same(4), ghost_bg);
-                let pill_bg = Color32::from_rgb(0x1A, 0x5B, 0x61);
+                let pill_bg = Color32::from_rgb(0x1A, 0x5F, 0x64);
+                let pill_fg = Color32::from_rgb(0xF0, 0xF0, 0xF0);
                 let tw = cleartype_text.measure_width(
                     ui,
                     &asset.file_name,
-                    9.5,
+                    10.0,
                     CtWeight::Regular,
-                    Color32::from_rgb(0xE6, 0xE6, 0xE6),
+                    pill_fg,
                     pill_bg,
                 );
                 let pill = Rect::from_min_size(
-                    Pos2::new(ghost.min.x + 2.0, ghost.min.y + 2.0),
-                    Vec2::new((tw + 6.0).round().min(ghost.width() - 4.0).max(8.0), 12.0),
+                    Pos2::new(ghost.min.x + 4.0, ghost.min.y + 2.0),
+                    Vec2::new((tw + 6.0).round().min(ghost.width() - 8.0).max(8.0), 14.0),
                 );
                 ui.painter().rect_filled(pill, CornerRadius::same(2), pill_bg);
                 cleartype_text.paint_left_center_w(
                     ui,
                     Pos2::new(pill.min.x + 3.0, pill.center().y.round()),
                     &asset.file_name,
-                    9.5,
+                    10.0,
                     CtWeight::Regular,
-                    Color32::from_rgb(0xE6, 0xE6, 0xE6),
+                    pill_fg,
                     pill_bg,
                 );
             });
@@ -9189,7 +9751,7 @@ fn show_player_panel(
             // Black composition viewport canvas (`base_rect`).
             ui.painter().rect_filled(base_rect, CornerRadius::ZERO, Color32::BLACK);
 
-            if !state.main_track.hidden {
+            if !state.is_track_hidden(clip.track_index) {
                 let src_time = timeline_clip_source_secs(
                     clip.start_secs,
                     clip.trim_in_secs,
@@ -11467,6 +12029,81 @@ mod tests {
         interior_xs.sort_by(|a, b| a.total_cmp(b));
         for pair in interior_xs.windows(2) {
             assert!((pair[1] - pair[0] - 3.0).abs() < 0.05, "unexpected +Import dash stride: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn timeline_drag_placeholder_cyan_insert_line_and_overlay_stack_match_capcut_rea() {
+        let mut st = EditorWorkspaceState::new_project("1212", "C:/Drafts");
+        let mid = st.add_imported_media(
+            "C:/Downloads/1212_jernih_hd_1080p.mp4".into(),
+            "1212_jernih_hd_1080p.mp4".into(),
+            MediaAssetKind::Video,
+            20.2,
+            1920,
+            1080,
+            30.0,
+            "21:40:00".into(),
+        );
+        st.add_media_to_timeline(mid, 0.0, 1.0, "21:40:01".into());
+
+        let panel = Rect::from_min_size(Pos2::new(0.0, 480.0), Vec2::new(980.0, 320.0));
+        let tb = Rect::from_min_size(panel.min, Vec2::new(panel.width(), EditorLayoutMetrics::TIMELINE_TOOLBAR_HEIGHT));
+        let canvas = compute_timeline_canvas_layout_ex(panel, tb, 0.0, false, true);
+        let origin_x = canvas.playhead_min_x;
+        let pps = 10.0_f32;
+
+        // 1. Main track drag: full `74px` gray placeholder aligned top-to-bottom with clip 1 (`2px` seam).
+        let stack0 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 0, 0.0);
+        assert_eq!(stack0.main.lane.height(), 76.0);
+        assert_eq!(stack0.main_clip_h, 74.0);
+        let main_ptr = Pos2::new(origin_x + 260.0, stack0.main.lane.center().y);
+        match compute_timeline_drag_target(main_ptr, origin_x, pps, 20.2, &stack0, &st) {
+            TimelineDragTarget::ExistingTrack { track_index, start_secs, placeholder_rect, .. } => {
+                assert_eq!(track_index, 0);
+                assert!((start_secs - 20.2).abs() < 1e-4);
+                assert_eq!(placeholder_rect.height(), 74.0);
+                assert_eq!(placeholder_rect.min.y, stack0.main_clip_min_y);
+                assert_eq!(placeholder_rect.min.x, (origin_x + 202.0 + 2.0).round());
+            }
+            other => panic!("expected main-track ExistingTrack placeholder, got {other:?}"),
+        }
+
+        // 2. Dragging ABOVE main track near `00:00`: switches to `InsertOverlayTrack` cyan line (`track 1`),
+        //    snapped cleanly to `0.0s`, with NO main-track placeholder.
+        let above_ptr = Pos2::new(origin_x + 4.0, stack0.main.lane.min.y - 30.0);
+        match compute_timeline_drag_target(above_ptr, origin_x, pps, 20.2, &stack0, &st) {
+            TimelineDragTarget::InsertOverlayTrack { insert_track_index, start_secs, insert_line_y, .. } => {
+                assert_eq!(insert_track_index, 1);
+                assert!((start_secs - 0.0).abs() < 1e-6);
+                assert_eq!(insert_line_y, (stack0.main.lane.min.y - TIMELINE_TRACK_GAP).round());
+            }
+            other => panic!("expected InsertOverlayTrack above main track, got {other:?}"),
+        }
+
+        // 3. After dropping above main track: overlay track 1 (`52px` lane, `50px` clip) stacks `2px` above main.
+        st.add_media_to_timeline_on_track(mid, 0.0, 1.0, 1, 0.0, true, "21:40:02".into());
+        let stack1 = compute_timeline_track_stack(panel, &canvas, TrackHeightMode::Default.clip_height_px(), 1, 0.0);
+        assert_eq!(stack1.overlays.len(), 1);
+        let ov1 = stack1.overlays[0];
+        assert_eq!(ov1.lane.height(), 52.0);
+        assert_eq!(ov1.clip_h, 50.0);
+        assert_eq!(ov1.lane.max.y + TIMELINE_TRACK_GAP, stack1.main.lane.min.y);
+
+        // Dragging over existing clip on overlay track 1 inserts overlay track 2 above it, while
+        // dragging into free space after 20.2s on overlay track 1 targets ExistingTrack(1) (`50px`).
+        let overlap_ptr = Pos2::new(origin_x + 50.0, ov1.lane.center().y);
+        assert!(matches!(
+            compute_timeline_drag_target(overlap_ptr, origin_x, pps, 20.2, &stack1, &st),
+            TimelineDragTarget::InsertOverlayTrack { insert_track_index: 2, .. }
+        ));
+        let free_ov_ptr = Pos2::new(origin_x + 260.0, ov1.lane.center().y);
+        match compute_timeline_drag_target(free_ov_ptr, origin_x, pps, 10.0, &stack1, &st) {
+            TimelineDragTarget::ExistingTrack { track_index, placeholder_rect, .. } => {
+                assert_eq!(track_index, 1);
+                assert_eq!(placeholder_rect.height(), 50.0);
+            }
+            other => panic!("expected ExistingTrack(1) in free overlay space, got {other:?}"),
         }
     }
 }
